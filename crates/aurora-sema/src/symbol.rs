@@ -196,7 +196,7 @@ impl Default for SymbolTable {
         // Their members are resolved dynamically by the VM, so the module
         // itself is exposed as an unknown-typed global to the type checker.
         for module in [
-            "math", "str", "array", "map", "set", "io", "time", "channel",
+            "math", "str", "array", "map", "set", "io", "time", "channel", "ptr", "bit", "cpu",
         ] {
             root.insert(Symbol::new_const(module, Type::Unknown, Span::default()));
         }

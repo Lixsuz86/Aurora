@@ -1,6 +1,7 @@
 //! High-performance Bytecode Virtual Machine, Linear Memory Manager, and Compiler for Aurora.
 
 pub mod compiler;
+pub mod ffi;
 pub mod frame;
 pub mod memory;
 pub mod opcode;

@@ -1,5 +1,6 @@
 //! Simulated Linear Memory for low-level pointer and allocation operations.
 
+use std::collections::HashMap;
 use thiserror::Error;
 
 /// Errors occurring during low-level memory operations.
@@ -21,6 +22,8 @@ pub struct LinearMemory {
     bytes: Vec<u8>,
     base_address: usize,
     free_offset: usize,
+    /// Tracks the requested size of each live allocation, keyed by address.
+    allocations: HashMap<usize, usize>,
 }
 
 impl Default for LinearMemory {
@@ -38,6 +41,7 @@ impl LinearMemory {
             bytes: vec![0; capacity],
             base_address: 0x1000,
             free_offset: 0,
+            allocations: HashMap::new(),
         }
     }
 
@@ -58,12 +62,80 @@ impl LinearMemory {
             self.bytes.resize(new_size, 0);
         }
 
+        self.allocations.insert(addr, size);
         addr
     }
 
-    /// Deallocates memory at `_ptr` (linear bump allocator placeholder).
-    pub fn free(&mut self, _ptr: usize) {
-        // In this bump allocator design, memory is reused per execution or cleared
+    /// Deallocates memory at `ptr` (linear bump allocator placeholder).
+    ///
+    /// The bump allocator does not reclaim the region, but the allocation is
+    /// forgotten so that later `realloc` calls do not copy stale data.
+    pub fn free(&mut self, ptr: usize) {
+        self.allocations.remove(&ptr);
+    }
+
+    /// Returns the requested size of a live allocation, if tracked.
+    #[must_use]
+    pub fn allocation_size(&self, ptr: usize) -> Option<usize> {
+        self.allocations.get(&ptr).copied()
+    }
+
+    /// Resizes an allocation, copying `min(old_size, new_size)` bytes to the
+    /// new region. Returns the new address.
+    pub fn realloc(
+        &mut self,
+        ptr: usize,
+        new_size: usize,
+        align: usize,
+    ) -> Result<usize, MemoryError> {
+        let old_size = self.allocations.get(&ptr).copied().unwrap_or(0);
+        let new_ptr = self.allocate(new_size, align);
+        let copy_len = old_size.min(new_size);
+        if copy_len > 0 {
+            let src = self.get_offset(ptr, copy_len)?;
+            let dst = self.get_offset(new_ptr, copy_len)?;
+            let chunk = self.bytes[src..src + copy_len].to_vec();
+            self.bytes[dst..dst + copy_len].copy_from_slice(&chunk);
+        }
+        self.allocations.remove(&ptr);
+        Ok(new_ptr)
+    }
+
+    /// Reads `len` raw bytes starting at `addr`.
+    pub fn read_bytes(&self, addr: usize, len: usize) -> Result<&[u8], MemoryError> {
+        let offset = self.get_offset(addr, len)?;
+        Ok(&self.bytes[offset..offset + len])
+    }
+
+    /// Writes `data` raw bytes starting at `addr`.
+    pub fn write_bytes(&mut self, addr: usize, data: &[u8]) -> Result<(), MemoryError> {
+        let offset = self.get_offset(addr, data.len())?;
+        self.bytes[offset..offset + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Reads a NUL-terminated C string starting at `addr`.
+    pub fn read_cstring(&self, addr: usize) -> Result<String, MemoryError> {
+        let mut offset = self.get_offset(addr, 1)?;
+        let mut bytes = Vec::new();
+        while let Some(&byte) = self.bytes.get(offset) {
+            if byte == 0 {
+                return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            bytes.push(byte);
+            offset += 1;
+        }
+        Err(MemoryError::OutOfBounds {
+            address: addr,
+            size: bytes.len() + 1,
+        })
+    }
+
+    /// Writes a C string (with a trailing NUL) starting at `addr`.
+    pub fn write_cstring(&mut self, addr: usize, text: &str) -> Result<(), MemoryError> {
+        let mut data = text.as_bytes().to_vec();
+        data.push(0);
+        self.write_bytes(addr, &data)
     }
 
     /// Translates raw memory address to internal byte slice offset.
@@ -181,6 +253,28 @@ mod tests {
         assert_eq!(ptr2, 0x1008);
         mem.write_f64(ptr2, 3.14159).unwrap();
         assert!((mem.read_f64(ptr2).unwrap() - 3.14159).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_realloc_copies_existing_bytes() {
+        let mut mem = LinearMemory::new(1024);
+        let ptr = mem.allocate(8, 8);
+        mem.write_i64(ptr, 0x1122_3344).unwrap();
+
+        let grown = mem.realloc(ptr, 32, 8).unwrap();
+        assert_ne!(grown, ptr);
+        assert_eq!(mem.read_i64(grown).unwrap(), 0x1122_3344);
+        assert_eq!(mem.allocation_size(grown), Some(32));
+        assert_eq!(mem.allocation_size(ptr), None);
+    }
+
+    #[test]
+    fn test_cstring_roundtrip() {
+        let mut mem = LinearMemory::new(256);
+        let ptr = mem.allocate(16, 8);
+        mem.write_cstring(ptr, "aurora").unwrap();
+        assert_eq!(mem.read_cstring(ptr).unwrap(), "aurora");
+        assert_eq!(mem.read_u8(ptr + 6).unwrap(), 0);
     }
 
     #[test]

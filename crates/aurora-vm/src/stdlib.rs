@@ -29,6 +29,9 @@ pub fn register(vm: &mut Vm) {
     register_io(vm);
     register_time(vm);
     register_channels(vm);
+    register_ptr(vm);
+    register_bit(vm);
+    register_cpu(vm);
 }
 
 fn register_core(vm: &mut Vm) {
@@ -147,6 +150,48 @@ fn register_time(vm: &mut Vm) {
     vm.define_native("time::now", Some(0), native_time_now);
     vm.define_native("time::sleep_ms", Some(1), native_time_sleep_ms);
     vm.define_native("time::elapsed", Some(0), native_clock);
+}
+
+fn register_ptr(vm: &mut Vm) {
+    vm.define_native("ptr::null", Some(0), native_ptr_null);
+    vm.define_native("ptr::is_null", Some(1), native_ptr_is_null);
+    vm.define_native("ptr::offset", Some(2), native_ptr_offset);
+    vm.define_native("ptr::read_i64", Some(1), native_ptr_read_i64);
+    vm.define_native("ptr::write_i64", Some(2), native_ptr_write_i64);
+    vm.define_native("ptr::read_u64", Some(1), native_ptr_read_u64);
+    vm.define_native("ptr::write_u64", Some(2), native_ptr_write_u64);
+    vm.define_native("ptr::read_f64", Some(1), native_ptr_read_f64);
+    vm.define_native("ptr::write_f64", Some(2), native_ptr_write_f64);
+    vm.define_native("ptr::read_u8", Some(1), native_ptr_read_u8);
+    vm.define_native("ptr::write_u8", Some(2), native_ptr_write_u8);
+    vm.define_native("ptr::read_cstr", Some(1), native_ptr_read_cstr);
+    vm.define_native("ptr::write_cstr", Some(2), native_ptr_write_cstr);
+}
+
+fn register_bit(vm: &mut Vm) {
+    vm.define_native("bit::and", Some(2), native_bit_and);
+    vm.define_native("bit::or", Some(2), native_bit_or);
+    vm.define_native("bit::xor", Some(2), native_bit_xor);
+    vm.define_native("bit::not", Some(1), native_bit_not);
+    vm.define_native("bit::shl", Some(2), native_bit_shl);
+    vm.define_native("bit::shr", Some(2), native_bit_shr);
+    vm.define_native("bit::rotl", Some(2), native_bit_rotl);
+    vm.define_native("bit::rotr", Some(2), native_bit_rotr);
+    vm.define_native("bit::count_ones", Some(1), native_bit_count_ones);
+    vm.define_native("bit::leading_zeros", Some(1), native_bit_leading_zeros);
+    vm.define_native("bit::trailing_zeros", Some(1), native_bit_trailing_zeros);
+    vm.define_native("bit::swap_bytes", Some(1), native_bit_swap_bytes);
+    vm.define_native("bit::to_hex", Some(1), native_bit_to_hex);
+    vm.define_native("bit::from_hex", Some(1), native_bit_from_hex);
+}
+
+fn register_cpu(vm: &mut Vm) {
+    vm.define_native("cpu::cores", Some(0), native_cpu_cores);
+    vm.define_native("cpu::arch", Some(0), native_cpu_arch);
+    vm.define_native("cpu::os", Some(0), native_cpu_os);
+    vm.define_native("cpu::page_size", Some(0), native_cpu_page_size);
+    vm.define_native("cpu::volatile_read", Some(1), native_ptr_read_i64);
+    vm.define_native("cpu::volatile_write", Some(2), native_ptr_write_i64);
 }
 
 fn register_channels(vm: &mut Vm) {
@@ -1054,6 +1099,217 @@ fn native_channel_len(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
 fn native_channel_is_closed(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
     let closed = as_channel(arg(args, 0)?)?.borrow().closed;
     Ok(Value::Bool(closed))
+}
+
+// =============================================================================
+// Raw pointers
+// =============================================================================
+
+fn native_ptr_null(_vm: &mut Vm, _args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Pointer(0))
+}
+
+fn native_ptr_is_null(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Bool(arg(args, 0)?.as_ptr()? == 0))
+}
+
+fn native_ptr_offset(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let base = arg(args, 0)?.as_ptr()?;
+    let offset = arg(args, 1)?.as_int()?;
+    let ptr = if offset >= 0 {
+        base.wrapping_add(offset as usize)
+    } else {
+        base.wrapping_sub(offset.unsigned_abs() as usize)
+    };
+    Ok(Value::Pointer(ptr))
+}
+
+fn native_ptr_read_i64(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    Ok(Value::Int(vm.memory.read_i64(ptr)?))
+}
+
+fn native_ptr_write_i64(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    let value = arg(args, 1)?.as_int()?;
+    vm.memory.write_i64(ptr, value)?;
+    Ok(Value::Int(value))
+}
+
+fn native_ptr_read_u64(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    Ok(Value::Int(vm.memory.read_u64(ptr)? as i64))
+}
+
+fn native_ptr_write_u64(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    let value = arg(args, 1)?.as_ptr()? as u64;
+    vm.memory.write_u64(ptr, value)?;
+    Ok(Value::Int(value as i64))
+}
+
+fn native_ptr_read_f64(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    Ok(Value::Float(vm.memory.read_f64(ptr)?))
+}
+
+fn native_ptr_write_f64(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    let value = arg(args, 1)?.as_float()?;
+    vm.memory.write_f64(ptr, value)?;
+    Ok(Value::Float(value))
+}
+
+fn native_ptr_read_u8(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    Ok(Value::Int(i64::from(vm.memory.read_u8(ptr)?)))
+}
+
+fn native_ptr_write_u8(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    let value = arg(args, 1)?.as_int()? as u8;
+    vm.memory.write_u8(ptr, value)?;
+    Ok(Value::Int(i64::from(value)))
+}
+
+fn native_ptr_read_cstr(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    Ok(Value::from(vm.memory.read_cstring(ptr)?))
+}
+
+fn native_ptr_write_cstr(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let ptr = arg(args, 0)?.as_ptr()?;
+    let text = as_string(arg(args, 1)?)?;
+    vm.memory.write_cstring(ptr, &text)?;
+    Ok(Value::Pointer(ptr))
+}
+
+// =============================================================================
+// Bit manipulation
+// =============================================================================
+
+fn shift_amount(value: &Value) -> Result<u32, VmError> {
+    let shift = value.as_int()?;
+    if shift < 0 {
+        return Err(runtime_error(format!(
+            "shift amount must be non-negative, found {shift}"
+        )));
+    }
+    Ok(shift as u32)
+}
+
+fn native_bit_and(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Int(
+        arg(args, 0)?.as_int()? & arg(args, 1)?.as_int()?,
+    ))
+}
+
+fn native_bit_or(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Int(
+        arg(args, 0)?.as_int()? | arg(args, 1)?.as_int()?,
+    ))
+}
+
+fn native_bit_xor(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Int(
+        arg(args, 0)?.as_int()? ^ arg(args, 1)?.as_int()?,
+    ))
+}
+
+fn native_bit_not(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Int(!arg(args, 0)?.as_int()?))
+}
+
+fn native_bit_shl(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let value = arg(args, 0)?.as_int()?;
+    Ok(Value::Int(value.wrapping_shl(shift_amount(arg(args, 1)?)?)))
+}
+
+fn native_bit_shr(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let value = arg(args, 0)?.as_int()?;
+    Ok(Value::Int(value.wrapping_shr(shift_amount(arg(args, 1)?)?)))
+}
+
+fn native_bit_rotl(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let value = arg(args, 0)?.as_int()?;
+    let shift = shift_amount(arg(args, 1)?)?;
+    Ok(Value::Int(value.rotate_left(shift)))
+}
+
+fn native_bit_rotr(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let value = arg(args, 0)?.as_int()?;
+    let shift = shift_amount(arg(args, 1)?)?;
+    Ok(Value::Int(value.rotate_right(shift)))
+}
+
+fn native_bit_count_ones(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    #[allow(clippy::cast_possible_wrap)]
+    Ok(Value::Int(i64::from(arg(args, 0)?.as_int()?.count_ones())))
+}
+
+fn native_bit_leading_zeros(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    #[allow(clippy::cast_possible_wrap)]
+    Ok(Value::Int(i64::from(
+        arg(args, 0)?.as_int()?.leading_zeros(),
+    )))
+}
+
+fn native_bit_trailing_zeros(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    #[allow(clippy::cast_possible_wrap)]
+    Ok(Value::Int(i64::from(
+        arg(args, 0)?.as_int()?.trailing_zeros(),
+    )))
+}
+
+fn native_bit_swap_bytes(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Int(arg(args, 0)?.as_int()?.swap_bytes()))
+}
+
+fn native_bit_to_hex(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::from(format!("0x{:x}", arg(args, 0)?.as_int()?)))
+}
+
+fn native_bit_from_hex(_vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let text = as_string(arg(args, 0)?)?;
+    let trimmed = text.trim();
+    let (negative, digits) = trimmed
+        .strip_prefix('-')
+        .map_or((false, trimmed), |rest| (true, rest));
+    let digits = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+        .unwrap_or(digits);
+    let parsed = u64::from_str_radix(digits, 16)
+        .map_err(|err| runtime_error(format!("from_hex('{trimmed}'): {err}")))?;
+    #[allow(clippy::cast_possible_wrap)]
+    let value = parsed as i64;
+    Ok(Value::Int(if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    }))
+}
+
+// =============================================================================
+// Hardware / platform queries
+// =============================================================================
+
+fn native_cpu_cores(_vm: &mut Vm, _args: &[Value]) -> Result<Value, VmError> {
+    #[allow(clippy::cast_possible_wrap)]
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) as i64;
+    Ok(Value::Int(cores))
+}
+
+fn native_cpu_arch(_vm: &mut Vm, _args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::from(std::env::consts::ARCH))
+}
+
+fn native_cpu_os(_vm: &mut Vm, _args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::from(std::env::consts::OS))
+}
+
+fn native_cpu_page_size(_vm: &mut Vm, _args: &[Value]) -> Result<Value, VmError> {
+    Ok(Value::Int(4096))
 }
 
 #[cfg(test)]

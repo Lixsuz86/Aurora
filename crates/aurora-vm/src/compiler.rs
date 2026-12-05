@@ -4,7 +4,7 @@ use crate::opcode::{Chunk, OpCode};
 use crate::value::{CompiledFunction, Value};
 use aurora_ast::ast::{
     AssignOp, BinaryOp, Block, Expr, ExprKind, FunctionDecl, ItemKind, Literal, PatternKind,
-    Program, Stmt, StmtKind, UnaryOp,
+    Program, Stmt, StmtKind, TypeExpr, TypeExprKind, UnaryOp,
 };
 use std::rc::Rc;
 use thiserror::Error;
@@ -391,7 +391,11 @@ impl FunctionCompiler {
                     UnaryOp::BitNot => self.emit_op(OpCode::BitNot, line),
                     UnaryOp::Deref => self.emit_op(OpCode::LoadDeref, line),
                     UnaryOp::AddressOf | UnaryOp::AddressOfMut => {
-                        // Address-of in VM simulated environment
+                        // Materialise the value in a fresh linear-memory cell
+                        // and yield its address. The simulated VM has
+                        // value-semantics pointers, so writes through the
+                        // resulting pointer do not alias the original variable.
+                        self.emit_op(OpCode::AddressOf, line);
                     }
                 }
             }
@@ -684,8 +688,15 @@ impl FunctionCompiler {
                 self.locals.pop();
                 self.scope_depth -= 1;
             }
-            ExprKind::Sizeof(_) | ExprKind::Alignof(_) => {
-                self.emit_constant(Value::Int(8), line)?;
+            ExprKind::Sizeof(ty) => {
+                let (size, _) = type_layout(ty);
+                #[allow(clippy::cast_possible_wrap)]
+                self.emit_constant(Value::Int(size as i64), line)?;
+            }
+            ExprKind::Alignof(ty) => {
+                let (_, align) = type_layout(ty);
+                #[allow(clippy::cast_possible_wrap)]
+                self.emit_constant(Value::Int(align as i64), line)?;
             }
             ExprKind::Cast { expr, .. } => {
                 self.compile_expr(expr)?;
@@ -849,6 +860,55 @@ impl BytecodeCompiler {
         compiler.compile_block(&decl.body)?;
 
         Ok(compiler.finish())
+    }
+}
+
+/// Rounds `value` up to the next multiple of `align`.
+fn align_up(value: usize, align: usize) -> usize {
+    let align = align.max(1);
+    value.div_ceil(align) * align
+}
+
+/// Computes the `(size, alignment)` of a type in bytes for the simulated
+/// 64-bit target used by the VM.
+fn type_layout(ty: &TypeExpr) -> (usize, usize) {
+    match &ty.kind {
+        TypeExprKind::Named(ident) => match ident.name.as_str() {
+            "bool" | "i8" | "u8" | "byte" => (1, 1),
+            "i16" | "u16" => (2, 2),
+            "i32" | "u32" | "f32" | "char" => (4, 4),
+            "i128" | "u128" => (16, 16),
+            "string" | "str" => (16, 8),
+            // `i64`, `u64`, `isize`, `usize`, floats and unresolved names all
+            // occupy a single machine word on the simulated 64-bit target.
+            _ => (8, 8),
+        },
+        TypeExprKind::Pointer { .. }
+        | TypeExprKind::Reference { .. }
+        | TypeExprKind::Function { .. } => (8, 8),
+        TypeExprKind::Optional(inner) => {
+            let (inner_size, inner_align) = type_layout(inner);
+            (align_up(inner_size, 8) + 8, inner_align.max(8))
+        }
+        TypeExprKind::Array { element, size } => {
+            let (elem_size, elem_align) = type_layout(element);
+            (elem_size * size.unwrap_or(1), elem_align)
+        }
+        TypeExprKind::Tuple(types) => {
+            let mut size = 0;
+            let mut align = 1;
+            for element in types {
+                let (elem_size, elem_align) = type_layout(element);
+                size = align_up(size, elem_align) + elem_size;
+                align = align.max(elem_align);
+            }
+            (align_up(size, align), align)
+        }
+        TypeExprKind::Generic { name, .. } => match name.name.as_str() {
+            "Option" | "Array" => (16, 8),
+            _ => (8, 8),
+        },
+        TypeExprKind::Unit => (0, 1),
     }
 }
 

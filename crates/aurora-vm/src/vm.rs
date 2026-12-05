@@ -164,9 +164,10 @@ impl Vm {
         }
     }
 
-    /// Registers the standard library and core built-in functions.
+    /// Registers the standard library, C ABI shims, and core built-ins.
     fn register_builtins(&mut self) {
         crate::stdlib::register(self);
+        crate::ffi::register(self);
     }
 
     /// Produces the next pseudo-random `u64` using a xorshift64* generator.
@@ -821,6 +822,24 @@ impl Vm {
                     let byte = val.as_int()? as u8;
                     self.memory.write_u8(ptr, byte)?;
                     self.push(val);
+                }
+                OpCode::AddressOf => {
+                    let value = self.pop()?;
+                    let ptr = self.memory.allocate(8, 8);
+                    match &value {
+                        Value::Int(i) => self.memory.write_i64(ptr, *i)?,
+                        Value::Float(f) => self.memory.write_f64(ptr, *f)?,
+                        Value::Bool(b) => self.memory.write_u8(ptr, u8::from(*b))?,
+                        Value::Pointer(p) => self.memory.write_u64(ptr, *p as u64)?,
+                        Value::Nil => self.memory.write_u64(ptr, 0)?,
+                        other => {
+                            return Err(VmError::RuntimeError(format!(
+                                "Cannot take the address of {}",
+                                other.type_name()
+                            )))
+                        }
+                    }
+                    self.push(Value::Pointer(ptr));
                 }
 
                 // Builtins / IO

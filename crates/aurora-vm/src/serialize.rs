@@ -291,6 +291,7 @@ fn write_opcode(w: &mut Vec<u8>, op: &OpCode) -> io::Result<()> {
         OpCode::StoreDeref => w.write_all(&[46])?,
         OpCode::Load8 => w.write_all(&[47])?,
         OpCode::Store8 => w.write_all(&[48])?,
+        OpCode::AddressOf => w.write_all(&[51])?,
         OpCode::Print(arity) => {
             w.write_all(&[49])?;
             w.write_all(&(*arity as u32).to_le_bytes())?;
@@ -365,6 +366,7 @@ fn read_opcode(r: &mut &[u8]) -> io::Result<OpCode> {
         48 => Ok(OpCode::Store8),
         49 => Ok(OpCode::Print(read_u32(r)? as usize)),
         50 => Ok(OpCode::Println(read_u32(r)? as usize)),
+        51 => Ok(OpCode::AddressOf),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Unknown OpCode tag in bytecode stream",
@@ -384,6 +386,10 @@ mod tests {
         chunk.write_opcode(OpCode::Constant(c1), 1);
         chunk.write_opcode(OpCode::Constant(c2), 1);
         chunk.write_opcode(OpCode::Add, 2);
+        chunk.write_opcode(OpCode::AddressOf, 3);
+        chunk.write_opcode(OpCode::Load8, 3);
+        chunk.write_opcode(OpCode::Store8, 3);
+        chunk.write_opcode(OpCode::Println(1), 3);
         chunk.write_opcode(OpCode::Return, 2);
 
         let func = CompiledFunction {

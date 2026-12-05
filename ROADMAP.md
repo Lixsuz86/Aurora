@@ -78,10 +78,10 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 - [x] Eşzamanlılık ve Kanallar (Channels, async/await temelleri).
 
 ### Faz 8: Düşük Seviyeli Sistem Yetenekleri & FFI
-- [ ] `unsafe` blokları ve doğrudan bellek işaretçileri (`*const T`, `*mut T`).
-- [ ] Manuel bellek yönetimi API'leri (`alloc`, `free`, `realloc`).
-- [ ] C ABI Uyumluluğu: C kütüphanelerini doğrudan dinamik/statik olarak bağlama (Zero-overhead C FFI).
-- [ ] Bit düzeyinde manipülasyon ve donanım kontrol yetenekleri.
+- [x] `unsafe` blokları ve doğrudan bellek işaretçileri (`*const T`, `*mut T`).
+- [x] Manuel bellek yönetimi API'leri (`alloc`, `free`, `realloc`).
+- [x] C ABI Uyumluluğu: `extern "C"` bildirimleri ve host C-ABI fonksiyonları (`malloc`, `memcpy`, `strlen`, ...).
+- [x] Bit düzeyinde manipülasyon ve donanım kontrol yetenekleri.
 
 ### Faz 9: LLVM / Cranelift ile Native AOT Derleme
 - [ ] Aurora IR -> LLVM IR çevirici.

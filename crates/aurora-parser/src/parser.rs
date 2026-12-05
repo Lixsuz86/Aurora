@@ -2,10 +2,10 @@
 
 use crate::error::ParseError;
 use aurora_ast::{
-    AssignOp, BinaryOp, Block, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind,
-    FunctionDecl, Ident, ImplDecl, Item, ItemKind, Literal, MatchArm, Param, Pattern, PatternKind,
-    Program, Span, Stmt, StmtKind, StructDecl, StructField, TraitDecl, TypeAliasDecl, TypeExpr,
-    TypeExprKind, UnaryOp, UseDecl,
+    AssignOp, BinaryOp, Block, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, ExternBlock,
+    ExternFunction, FunctionDecl, Ident, ImplDecl, Item, ItemKind, Literal, MatchArm, Param,
+    Pattern, PatternKind, Program, Span, Stmt, StmtKind, StructDecl, StructField, TraitDecl,
+    TypeAliasDecl, TypeExpr, TypeExprKind, UnaryOp, UseDecl,
 };
 use aurora_lexer::{Token, TokenKind};
 
@@ -138,7 +138,8 @@ impl Parser {
             | TokenKind::Trait
             | TokenKind::Impl
             | TokenKind::Type
-            | TokenKind::Use => true,
+            | TokenKind::Use
+            | TokenKind::Extern => true,
             TokenKind::Pub => matches!(
                 self.peek_ahead(1).kind,
                 TokenKind::Fn
@@ -195,6 +196,11 @@ impl Parser {
                 let ud = self.parse_use_decl()?;
                 let span = ud.path.first().map_or(Span::default(), |id| id.span);
                 Ok(Item::new(ItemKind::Use(ud), span))
+            }
+            TokenKind::Extern => {
+                let block = self.parse_extern_block()?;
+                let span = block.span;
+                Ok(Item::new(ItemKind::ExternBlock(block), span))
             }
             _ => {
                 let peek = self.peek();
@@ -441,6 +447,75 @@ impl Parser {
         self.match_token(&TokenKind::Semicolon);
 
         Ok(UseDecl { path, is_glob })
+    }
+
+    fn parse_extern_block(&mut self) -> Result<ExternBlock, ParseError> {
+        let start = self.consume(&TokenKind::Extern, "expected 'extern'")?;
+
+        let abi = if let TokenKind::Str(name) = &self.peek().kind {
+            let name = name.clone();
+            self.advance();
+            name
+        } else {
+            "C".to_string()
+        };
+
+        self.consume(&TokenKind::OpenBrace, "expected '{' after extern ABI")?;
+        let mut functions = Vec::new();
+
+        while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
+            self.consume(&TokenKind::Fn, "expected 'fn' in extern block")?;
+            let name = self.parse_ident()?;
+
+            self.consume(
+                &TokenKind::OpenParen,
+                "expected '(' after extern function name",
+            )?;
+            let mut params = Vec::new();
+            while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
+                let param_name = self.parse_ident()?;
+                self.consume(&TokenKind::Colon, "expected ':' after parameter name")?;
+                let param_type = self.parse_type_expr()?;
+                let span = param_name.span.merge(param_type.span);
+                params.push(Param {
+                    name: param_name,
+                    type_annotation: param_type,
+                    span,
+                });
+
+                if !self.match_token(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.consume(
+                &TokenKind::CloseParen,
+                "expected ')' after extern parameters",
+            )?;
+
+            let return_type = if self.match_token(&TokenKind::Arrow) {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+
+            let end = self.consume(
+                &TokenKind::Semicolon,
+                "expected ';' after extern function declaration",
+            )?;
+            functions.push(ExternFunction {
+                span: name.span.merge(end.span),
+                name,
+                params,
+                return_type,
+            });
+        }
+
+        let close = self.consume(&TokenKind::CloseBrace, "expected '}' closing extern block")?;
+        Ok(ExternBlock {
+            abi,
+            functions,
+            span: start.span.merge(close.span),
+        })
     }
 
     /// Parses a single statement.
@@ -1581,6 +1656,33 @@ mod tests {
             } else {
                 panic!("Expected match expression");
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_extern_c_block() {
+        let code = r#"
+            extern "C" {
+                fn malloc(size: usize) -> *mut u8;
+                fn strlen(ptr: *const u8) -> usize;
+                fn free(ptr: *mut u8);
+            }
+        "#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+
+        assert_eq!(program.items.len(), 1);
+        if let ItemKind::ExternBlock(block) = &program.items[0].kind {
+            assert_eq!(block.abi, "C");
+            assert_eq!(block.functions.len(), 3);
+            assert_eq!(block.functions[0].name.name, "malloc");
+            assert_eq!(block.functions[0].params.len(), 1);
+            assert!(block.functions[0].return_type.is_some());
+            assert!(block.functions[2].return_type.is_none());
+        } else {
+            panic!("Expected extern block");
         }
     }
 }

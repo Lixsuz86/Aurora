@@ -162,6 +162,26 @@ impl SemanticAnalyzer {
                     span: ta.name.span,
                 });
             }
+            ItemKind::ExternBlock(block) => {
+                // Foreign functions follow the C ABI and are inherently unsafe
+                // to call: the host cannot guarantee their memory or type
+                // contracts.
+                for func in &block.functions {
+                    let params = func
+                        .params
+                        .iter()
+                        .map(|p| Type::from_ast(&p.type_annotation))
+                        .collect::<Vec<_>>();
+                    let return_type = func.return_type.as_ref().map_or(Type::Unit, Type::from_ast);
+                    self.symbol_table.insert(Symbol::new_fn(
+                        func.name.name.clone(),
+                        params,
+                        return_type,
+                        true,
+                        func.name.span,
+                    ));
+                }
+            }
             ItemKind::Trait(_) | ItemKind::Impl(_) | ItemKind::Use(_) => {
                 // Handled in subsequent passes
             }

@@ -445,6 +445,28 @@ pub struct UseDecl {
     pub is_glob: bool,
 }
 
+/// A single function declared inside an `extern` block.
+///
+/// Foreign functions have no body; they are resolved at runtime by the host
+/// environment (for example a C-ABI compatible shared library or an embedded
+/// native function).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFunction {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub span: Span,
+}
+
+/// Foreign function declaration block (`extern "C" { ... }`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternBlock {
+    /// ABI name, e.g. `"C"`.
+    pub abi: String,
+    pub functions: Vec<ExternFunction>,
+    pub span: Span,
+}
+
 /// Items that can appear at module or file scope.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemKind {
@@ -455,6 +477,7 @@ pub enum ItemKind {
     Impl(ImplDecl),
     TypeAlias(TypeAliasDecl),
     Use(UseDecl),
+    ExternBlock(ExternBlock),
 }
 
 /// An item tagged with its source span.

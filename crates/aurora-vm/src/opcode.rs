@@ -87,6 +87,9 @@ pub enum OpCode {
     StoreDeref,
     Load8,
     Store8,
+    /// Pops a value, stores it in a fresh linear-memory cell, and pushes the
+    /// resulting raw pointer (`&value`).
+    AddressOf,
 
     // Builtins / IO
     Print(usize),
@@ -262,6 +265,7 @@ impl Chunk {
             OpCode::StoreDeref => s.push_str("STORE_DEREF"),
             OpCode::Load8 => s.push_str("LOAD_8"),
             OpCode::Store8 => s.push_str("STORE_8"),
+            OpCode::AddressOf => s.push_str("ADDRESS_OF"),
             OpCode::Print(arity) => {
                 let _ = write!(s, "{:<16} arity={arity}", "PRINT");
             }
