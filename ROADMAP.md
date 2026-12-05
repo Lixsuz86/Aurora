@@ -72,10 +72,10 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 - [x] Kapsamlı entegrasyon test takımı ve örnek Aurora programları (`examples/`).
 
 ### Faz 7: Standart Kütüphane (Aurora Core / Stdlib)
-- [ ] Giriş/Çıkış (I/O, dosya işlemleri, konsol renklendirme).
-- [ ] Temel veri yapıları: Dinamik Diziler (`Array<T>`), Hash Tabloları (`Map<K, V>`), Kümeler (`Set<T>`).
-- [ ] Matematik ve dize (string) manipülasyon yardımcıları.
-- [ ] Eşzamanlılık ve Kanallar (Channels, async/await temelleri).
+- [x] Giriş/Çıkış (I/O, dosya işlemleri, konsol renklendirme).
+- [x] Temel veri yapıları: Dinamik Diziler (`Array<T>`), Hash Tabloları (`Map<K, V>`), Kümeler (`Set<T>`).
+- [x] Matematik ve dize (string) manipülasyon yardımcıları.
+- [x] Eşzamanlılık ve Kanallar (Channels, async/await temelleri).
 
 ### Faz 8: Düşük Seviyeli Sistem Yetenekleri & FFI
 - [ ] `unsafe` blokları ve doğrudan bellek işaretçileri (`*const T`, `*mut T`).

@@ -3,12 +3,66 @@
 use crate::opcode::Chunk;
 use crate::vm::{Vm, VmError};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
 /// Signature for native functions callable by Aurora bytecode.
 pub type NativeFn = fn(&mut Vm, &[Value]) -> Result<Value, VmError>;
+
+/// Key types accepted by the standard library `Map` and `Set` containers.
+///
+/// Floating-point values are intentionally excluded because they are not
+/// totally ordered/hashable (`NaN`), which keeps lookups deterministic.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MapKey {
+    Int(i64),
+    Bool(bool),
+    String(String),
+}
+
+impl MapKey {
+    /// Converts a runtime value into a map/set key.
+    pub fn from_value(value: &Value) -> Result<Self, VmError> {
+        match value {
+            Value::Int(i) => Ok(Self::Int(*i)),
+            Value::Bool(b) => Ok(Self::Bool(*b)),
+            Value::String(s) => Ok(Self::String((**s).clone())),
+            other => Err(VmError::TypeMismatch {
+                expected: "hashable key (int, bool, string)",
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    /// Converts the key back into a runtime value.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Int(i) => Value::Int(*i),
+            Self::Bool(b) => Value::Bool(*b),
+            Self::String(s) => Value::from(s.clone()),
+        }
+    }
+}
+
+impl fmt::Display for MapKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(i) => write!(f, "{i}"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::String(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+/// A cooperative, single-threaded message channel used as a concurrency
+/// foundation until true OS threads and async/await land.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Channel {
+    pub queue: VecDeque<Value>,
+    pub closed: bool,
+}
 
 /// A native Rust function exposed to the Aurora runtime.
 #[derive(Clone)]
@@ -67,6 +121,9 @@ pub enum Value {
     Float(f64),
     String(Rc<String>),
     Array(Rc<RefCell<Vec<Value>>>),
+    Map(Rc<RefCell<HashMap<MapKey, Value>>>),
+    Set(Rc<RefCell<HashSet<MapKey>>>),
+    Channel(Rc<RefCell<Channel>>),
     Pointer(usize), // Direct memory address for low-level operations
     Function(Rc<CompiledFunction>),
     Native(NativeFunction),
@@ -84,6 +141,9 @@ impl Value {
             Self::Float(f) => *f != 0.0 && !f.is_nan(),
             Self::String(s) => !s.is_empty(),
             Self::Array(arr) => !arr.borrow().is_empty(),
+            Self::Map(map) => !map.borrow().is_empty(),
+            Self::Set(set) => !set.borrow().is_empty(),
+            Self::Channel(ch) => !ch.borrow().queue.is_empty(),
             Self::Pointer(p) => *p != 0,
             Self::Function(_) | Self::Native(_) | Self::Struct(_) => true,
         }
@@ -99,6 +159,9 @@ impl Value {
             Self::Float(_) => "float",
             Self::String(_) => "string",
             Self::Array(_) => "array",
+            Self::Map(_) => "map",
+            Self::Set(_) => "set",
+            Self::Channel(_) => "channel",
             Self::Pointer(_) => "pointer",
             Self::Function(_) => "function",
             Self::Native(_) => "native function",
@@ -215,6 +278,41 @@ impl fmt::Display for Value {
                     write!(f, "{item}")?;
                 }
                 write!(f, "]")
+            }
+            Self::Map(map) => {
+                let entries = map.borrow();
+                let mut sorted: Vec<_> = entries.iter().collect();
+                sorted.sort_by_key(|(key, _)| key.to_string());
+                write!(f, "{{")?;
+                for (i, (key, value)) in sorted.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{key}: {value}")?;
+                }
+                write!(f, "}}")
+            }
+            Self::Set(set) => {
+                let items = set.borrow();
+                let mut sorted: Vec<_> = items.iter().collect();
+                sorted.sort_by_key(ToString::to_string);
+                write!(f, "{{")?;
+                for (i, item) in sorted.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, "}}")
+            }
+            Self::Channel(ch) => {
+                let ch = ch.borrow();
+                write!(
+                    f,
+                    "<channel queued={} closed={}>",
+                    ch.queue.len(),
+                    ch.closed
+                )
             }
             Self::Function(func) => write!(f, "<fn {}>", func.name),
             Self::Native(native) => write!(f, "<native fn {}>", native.name),

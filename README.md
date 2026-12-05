@@ -24,6 +24,7 @@ Aurora; modern, okunabilir ve ekspresif bir söz dizimini C/Rust düzeyinde sıf
   * *High-level Safe*: GC duraksaması olmadan otomatik güvenli bellek (RAII & Statik Yaşam Süresi).
   * *Low-level System*: Doğrudan ham işaretçiler (`*const T`, `*mut T`), manuel tahsis ve C FFI.
 * **Gelişmiş Tip Sistemi**: Güçlü statik tipleme, yerel tip çıkarımı, null güvenliği (`Option<T>`), pattern matching.
+* **Kapsamlı Standart Kütüphane**: `math`, `str`, `array`, `map`, `set`, `io`, `time` ve kooperatif `channel` modülleri (`math::sqrt`, `str::upper`, `map::set`, `channel::send`).
 
 ---
 
@@ -33,7 +34,7 @@ Aurora; modern, okunabilir ve ekspresif bir söz dizimini C/Rust düzeyinde sıf
 * `crates/aurora-lexer`: Sıfır kopyalı (zero-copy), UTF-8 destekli tokenizasyon motoru.
 * `crates/aurora-parser`: Pratt algoritması tabanlı öncelik denetimli söz dizimi ayrıştırıcısı.
 * `crates/aurora-sema`: Semantik analiz, tip çıkarımı ve hiyerarşik sembol tablosu.
-* `crates/aurora-vm`: Komut kümesi (Bytecode OpCodes) ve yüksek performanslı sanal makine.
+* `crates/aurora-vm`: Komut kümesi (Bytecode OpCodes), yüksek performanslı sanal makine ve standart kütüphane (`stdlib`).
 * `crates/aurora-cli`: `aurora` komut satırı arayüzü (`run`, `build`, `check`, `repl`).
 
 ---

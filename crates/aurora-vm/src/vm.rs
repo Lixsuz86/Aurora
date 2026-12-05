@@ -7,7 +7,7 @@ use crate::value::{CompiledFunction, NativeFn, NativeFunction, StructInstance, V
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Runtime errors produced during bytecode execution.
@@ -58,6 +58,7 @@ pub struct Vm {
     pub output_capture: Option<String>,
     pub max_frames: usize,
     pub start_time: Instant,
+    pub(crate) rng_state: u64,
 }
 
 impl Default for Vm {
@@ -77,6 +78,10 @@ impl Vm {
             output_capture: None,
             max_frames: 1024,
             start_time: Instant::now(),
+            rng_state: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+                | 1,
         };
 
         vm.register_builtins();
@@ -159,107 +164,19 @@ impl Vm {
         }
     }
 
-    /// Registers the standard built-in functions.
+    /// Registers the standard library and core built-in functions.
     fn register_builtins(&mut self) {
-        // clock(): returns elapsed seconds as float
-        self.define_native("clock", Some(0), |vm, _args| {
-            #[allow(clippy::cast_precision_loss)]
-            let elapsed = vm.start_time.elapsed().as_secs_f64();
-            Ok(Value::Float(elapsed))
-        });
+        crate::stdlib::register(self);
+    }
 
-        // alloc(size): allocates linear memory
-        self.define_native("alloc", Some(1), |vm, args| {
-            let size = args[0].as_int()? as usize;
-            let ptr = vm.memory.allocate(size, 8);
-            Ok(Value::Pointer(ptr))
-        });
-
-        // free(ptr): releases linear memory
-        self.define_native("free", Some(1), |vm, args| {
-            let ptr = args[0].as_ptr()?;
-            vm.memory.free(ptr);
-            Ok(Value::Nil)
-        });
-
-        // len(collection): returns string or array length
-        self.define_native("len", Some(1), |_vm, args| match &args[0] {
-            Value::String(s) => Ok(Value::Int(s.len() as i64)),
-            Value::Array(arr) => Ok(Value::Int(arr.borrow().len() as i64)),
-            other => Err(VmError::TypeMismatch {
-                expected: "string or array",
-                found: other.type_name(),
-            }),
-        });
-
-        // push(array, value): appends item to array
-        self.define_native("push", Some(2), |_vm, args| match &args[0] {
-            Value::Array(arr) => {
-                arr.borrow_mut().push(args[1].clone());
-                Ok(Value::Nil)
-            }
-            other => Err(VmError::TypeMismatch {
-                expected: "array",
-                found: other.type_name(),
-            }),
-        });
-
-        // pop(array): removes and returns last item
-        self.define_native("pop", Some(1), |_vm, args| match &args[0] {
-            Value::Array(arr) => Ok(arr.borrow_mut().pop().unwrap_or(Value::Nil)),
-            other => Err(VmError::TypeMismatch {
-                expected: "array",
-                found: other.type_name(),
-            }),
-        });
-
-        // assert(cond, [msg])
-        self.define_native("assert", None, |_vm, args| {
-            if args.is_empty() {
-                return Err(VmError::InvalidArity {
-                    expected: 1,
-                    found: 0,
-                });
-            }
-            if !args[0].is_truthy() {
-                let msg = args
-                    .get(1)
-                    .map_or_else(|| "assertion failed".into(), ToString::to_string);
-                return Err(VmError::AssertionFailed(msg));
-            }
-            Ok(Value::Bool(true))
-        });
-
-        // assert_eq(actual, expected)
-        self.define_native("assert_eq", Some(2), |_vm, args| {
-            if args[0] != args[1] {
-                let msg = format!("assert_eq failed: {} != {}", args[0], args[1]);
-                return Err(VmError::AssertionFailed(msg));
-            }
-            Ok(Value::Bool(true))
-        });
-
-        // println(...args): prints arguments separated by space with a newline
-        self.define_native("println", None, |vm, args| {
-            let line = args
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            vm.println_output(&line);
-            Ok(Value::Nil)
-        });
-
-        // print(...args): prints arguments separated by space without newline
-        self.define_native("print", None, |vm, args| {
-            let text = args
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            vm.print_output(&text);
-            Ok(Value::Nil)
-        });
+    /// Produces the next pseudo-random `u64` using a xorshift64* generator.
+    pub(crate) fn next_random_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
     /// Retrieves a string constant from the current function chunk.

@@ -1,0 +1,59 @@
+// Aurora Phase 7 - Standard Library Showcase
+
+fn main() {
+    println("=== Aurora Standard Library ===");
+
+    // Math
+    println("sqrt(81) =", math::sqrt(81.0));
+    println("abs(-42) =", math::abs(-42));
+    println("max(3, 7) =", math::max(3, 7));
+    println("pi =", math::pi());
+
+    // Strings
+    let title = "  aurora language  ";
+    println("trim:", str::trim(title));
+    println("upper:", str::upper(str::trim(title)));
+    println("replace:", str::replace("a-b-c", "-", "+"));
+    println("split:", str::split("alpha,beta,gamma", ","));
+    println("join:", str::join(["one", "two", "three"], " | "));
+    assert_eq(str::index_of("aurora", "ror"), 2);
+    assert_eq(str::substring("aurora", 0, 3), "aur");
+
+    // Arrays
+    let numbers = [5, 3, 9, 1, 7];
+    array::sort(numbers);
+    println("sorted:", numbers);
+    println("sum:", array::sum(numbers));
+    println("min/max:", array::min(numbers), array::max(numbers));
+    array::push(numbers, 11);
+    println("after push:", numbers);
+    let tail = array::slice(numbers, -2, len(numbers));
+    println("last two:", tail);
+
+    // Maps
+    let scores = map::new();
+    map::set(scores, "alice", 95);
+    map::set(scores, "bob", 87);
+    println("alice:", map::get(scores, "alice"));
+    println("keys:", map::keys(scores));
+    assert(map::has(scores, "bob"));
+
+    // Sets
+    let seen = set::new();
+    set::add(seen, "aurora");
+    set::add(seen, "aurora");
+    set::add(seen, "vm");
+    println("unique:", set::values(seen), "count:", set::len(seen));
+
+    // Channels (cooperative message queue)
+    let ch = channel::new();
+    channel::send(ch, "hello");
+    channel::send(ch, "world");
+    println("queued:", channel::len(ch));
+    println("recv:", channel::recv(ch));
+    println("recv:", channel::recv(ch));
+    channel::close(ch);
+
+    println("elapsed seconds:", time::elapsed());
+    println("Done.");
+}

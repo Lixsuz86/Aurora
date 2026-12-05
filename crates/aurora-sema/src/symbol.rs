@@ -192,6 +192,14 @@ impl Default for SymbolTable {
             false,
             Span::default(),
         ));
+        // Standard library module namespaces (`math::sqrt`, `str::upper`, ...).
+        // Their members are resolved dynamically by the VM, so the module
+        // itself is exposed as an unknown-typed global to the type checker.
+        for module in [
+            "math", "str", "array", "map", "set", "io", "time", "channel",
+        ] {
+            root.insert(Symbol::new_const(module, Type::Unknown, Span::default()));
+        }
         Self { scopes: vec![root] }
     }
 }

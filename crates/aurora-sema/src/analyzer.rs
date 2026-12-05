@@ -366,6 +366,12 @@ impl SemanticAnalyzer {
                     | BinaryOp::Div
                     | BinaryOp::Mod
                     | BinaryOp::Power => {
+                        // Dynamically typed standard-library calls yield `Unknown`;
+                        // defer the operator check to runtime instead of erroring.
+                        if left_ty == Type::Unknown || right_ty == Type::Unknown {
+                            return Type::Unknown;
+                        }
+
                         // String concatenation with '+'
                         if *op == BinaryOp::Add
                             && (left_ty == Type::String || right_ty == Type::String)
@@ -392,7 +398,11 @@ impl SemanticAnalyzer {
                         }
                     }
                     BinaryOp::Eq | BinaryOp::NotEq => {
-                        if !left_ty.can_coerce_to(&right_ty) && !right_ty.can_coerce_to(&left_ty) {
+                        if left_ty != Type::Unknown
+                            && right_ty != Type::Unknown
+                            && !left_ty.can_coerce_to(&right_ty)
+                            && !right_ty.can_coerce_to(&left_ty)
+                        {
                             self.errors.push(SemanticError::TypeMismatch {
                                 expected: left_ty,
                                 found: right_ty,
@@ -402,7 +412,10 @@ impl SemanticAnalyzer {
                         Type::Bool
                     }
                     BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                        if !left_ty.is_numeric() || !right_ty.is_numeric() {
+                        if left_ty != Type::Unknown
+                            && right_ty != Type::Unknown
+                            && (!left_ty.is_numeric() || !right_ty.is_numeric())
+                        {
                             self.errors.push(SemanticError::InvalidBinaryOp {
                                 op: *op,
                                 left: left_ty,
@@ -413,7 +426,10 @@ impl SemanticAnalyzer {
                         Type::Bool
                     }
                     BinaryOp::And | BinaryOp::Or => {
-                        if left_ty != Type::Bool || right_ty != Type::Bool {
+                        if left_ty != Type::Unknown
+                            && right_ty != Type::Unknown
+                            && (left_ty != Type::Bool || right_ty != Type::Bool)
+                        {
                             self.errors.push(SemanticError::InvalidBinaryOp {
                                 op: *op,
                                 left: left_ty,
@@ -428,7 +444,10 @@ impl SemanticAnalyzer {
                     | BinaryOp::BitXor
                     | BinaryOp::Shl
                     | BinaryOp::Shr => {
-                        if !left_ty.is_integer() || !right_ty.is_integer() {
+                        if left_ty != Type::Unknown
+                            && right_ty != Type::Unknown
+                            && (!left_ty.is_integer() || !right_ty.is_integer())
+                        {
                             self.errors.push(SemanticError::InvalidBinaryOp {
                                 op: *op,
                                 left: left_ty.clone(),
@@ -644,7 +663,14 @@ impl SemanticAnalyzer {
                         }
                         *return_type
                     }
-                    Type::Unknown => Type::Unknown,
+                    Type::Unknown => {
+                        // Still visit the arguments so undefined variables and
+                        // nested type errors are reported for dynamic calls.
+                        for arg in args {
+                            self.check_expr(arg);
+                        }
+                        Type::Unknown
+                    }
                     other => {
                         self.errors.push(SemanticError::NotCallable {
                             ty: other,
