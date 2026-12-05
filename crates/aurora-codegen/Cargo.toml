@@ -1,0 +1,20 @@
+[package]
+name = "aurora-codegen"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "LLVM IR backend and native AOT compiler for Aurora"
+
+[dependencies]
+aurora-ast = { workspace = true }
+aurora-vm = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+aurora-lexer = { workspace = true }
+aurora-parser = { workspace = true }
+aurora-sema = { workspace = true }
+
+[lints]
+workspace = true

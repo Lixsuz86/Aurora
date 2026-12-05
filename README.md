@@ -26,6 +26,7 @@ Aurora; modern, okunabilir ve ekspresif bir söz dizimini C/Rust düzeyinde sıf
 * **Gelişmiş Tip Sistemi**: Güçlü statik tipleme, yerel tip çıkarımı, null güvenliği (`Option<T>`), pattern matching.
 * **Kapsamlı Standart Kütüphane**: `math`, `str`, `array`, `map`, `set`, `io`, `time`, `channel`, `ptr`, `bit` ve `cpu` modülleri (`math::sqrt`, `str::upper`, `map::set`, `channel::send`).
 * **Düşük Seviyeli Sistem Erişimi**: `unsafe` blokları, ham işaretçiler (`*const T`, `*mut T`), `alloc`/`free`/`realloc`, `extern "C"` ile C ABI FFI, ve bit düzeyinde işlemler (`bit::count_ones`, `bit::rotl`).
+* **Native AOT (LLVM)**: Aurora IR'yi LLVM IR'ye indirgeyip `clang` ile platforma özgü makine kodu üretir (`aurora aot`). `-O0..-O3`, `--lto` ve `--target <triple>` desteklenir. AOT backend'i çekirdek dil, sayılar, diziler, işaretçiler/FFI ve senkron standart kütüphane alt kümesini kapsar; `map`, `set` ve `channel` gibi dinamik yapılar VM üzerinde çalışmaya devam eder.
 
 ---
 
@@ -36,7 +37,8 @@ Aurora; modern, okunabilir ve ekspresif bir söz dizimini C/Rust düzeyinde sıf
 * `crates/aurora-parser`: Pratt algoritması tabanlı öncelik denetimli söz dizimi ayrıştırıcısı.
 * `crates/aurora-sema`: Semantik analiz, tip çıkarımı ve hiyerarşik sembol tablosu.
 * `crates/aurora-vm`: Komut kümesi (Bytecode OpCodes), yüksek performanslı sanal makine, standart kütüphane (`stdlib`) ve C ABI/FFI katmanı (`ffi`).
-* `crates/aurora-cli`: `aurora` komut satırı arayüzü (`run`, `build`, `check`, `repl`).
+* `crates/aurora-codegen`: Aurora IR'den LLVM IR üreten native AOT backend'i ve C ABI runtime'ı.
+* `crates/aurora-cli`: `aurora` komut satırı arayüzü (`run`, `build`, `aot`, `check`, `repl`, `fmt`).
 
 ---
 
@@ -56,6 +58,12 @@ cargo clippy --workspace
 
 # CLI uygulamasını çalıştırma
 cargo run -p aurora-cli -- --help
+
+# LLVM tabanlı native derleme (clang gerekir)
+cargo run -p aurora-cli -- aot examples/fibonacci.au -O 3 --lto
+
+# Üretilen LLVM IR'yi de sakla
+cargo run -p aurora-cli -- aot examples/fibonacci.au --emit-llvm
 ```
 
 ---

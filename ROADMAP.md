@@ -84,9 +84,9 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 - [x] Bit düzeyinde manipülasyon ve donanım kontrol yetenekleri.
 
 ### Faz 9: LLVM / Cranelift ile Native AOT Derleme
-- [ ] Aurora IR -> LLVM IR çevirici.
-- [ ] Platforma özgü optimize edilmiş makine kodu (ELF, PE/COFF, Mach-O) üretimi.
-- [ ] LTO (Link-Time Optimization) ve agresif optimizasyon bayrakları.
+- [x] Aurora IR -> LLVM IR çevirici (`aurora-codegen`, `aurora aot`).
+- [x] Platforma özgü optimize edilmiş makine kodu (ELF, PE/COFF, Mach-O) üretimi (`clang` ve `--target <triple>` ile).
+- [x] LTO (Link-Time Optimization) ve agresif optimizasyon bayrakları (`--lto`, `-O0..-O3`).
 
 ---
 

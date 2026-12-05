@@ -47,6 +47,27 @@ pub enum Commands {
         disasm: bool,
     },
 
+    /// Compile Aurora source to a native executable through LLVM (AOT)
+    Aot {
+        /// Source file path (*.au)
+        file: PathBuf,
+        /// Output executable path
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// LLVM optimization level (0-3)
+        #[arg(short = 'O', long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=3))]
+        opt: u8,
+        /// Target triple, for example x86_64-unknown-linux-gnu
+        #[arg(long)]
+        target: Option<String>,
+        /// Enable link-time optimization (LTO)
+        #[arg(long)]
+        lto: bool,
+        /// Also write the generated LLVM IR next to the output
+        #[arg(long)]
+        emit_llvm: bool,
+    },
+
     /// Check syntax and types without executing
     Check {
         /// Source file path (*.au)

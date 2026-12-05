@@ -6,6 +6,7 @@ members = [
     "crates/aurora-parser",
     "crates/aurora-sema",
     "crates/aurora-vm",
+    "crates/aurora-codegen",
     "crates/aurora-cli",
 ]
 
@@ -25,6 +26,7 @@ aurora-lexer = { path = "crates/aurora-lexer", version = "0.1.0" }
 aurora-parser = { path = "crates/aurora-parser", version = "0.1.0" }
 aurora-sema = { path = "crates/aurora-sema", version = "0.1.0" }
 aurora-vm = { path = "crates/aurora-vm", version = "0.1.0" }
+aurora-codegen = { path = "crates/aurora-codegen", version = "0.1.0" }
 
 # External utility dependencies
 thiserror = "2.0"

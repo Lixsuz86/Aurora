@@ -23,6 +23,21 @@ fn main() {
             optimize: _,
             disasm,
         }) => build_file(&file, output.as_deref(), disasm),
+        Some(Commands::Aot {
+            file,
+            output,
+            opt,
+            target,
+            lto,
+            emit_llvm,
+        }) => aot_file(
+            &file,
+            output.as_deref(),
+            opt,
+            target.as_deref(),
+            lto,
+            emit_llvm,
+        ),
         Some(Commands::Check { file }) => check_file(&file),
         Some(Commands::Fmt { files, check }) => fmt_files(&files, check),
         Some(Commands::Repl) => run_repl(),
@@ -269,6 +284,113 @@ fn build_file(path: &Path, output: Option<&Path>, show_disasm: bool) -> i32 {
         serialized.len()
     );
     0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aot_file(
+    path: &Path,
+    output: Option<&Path>,
+    opt: u8,
+    target: Option<&str>,
+    lto: bool,
+    emit_llvm: bool,
+) -> i32 {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("Error reading '{}': {err}", path.display());
+            return 1;
+        }
+    };
+
+    let file_id = aurora_ast::FileId(0);
+    let source_file = aurora_ast::SourceFile::new(
+        file_id,
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        &source,
+        Some(path.to_path_buf()),
+    );
+
+    let mut lexer = aurora_lexer::Lexer::new(&source);
+    let tokens = lexer.tokenize();
+    let mut has_errors = false;
+    for diag in lexer.diagnostics() {
+        eprint!("{}", diag.render(&source_file));
+        if diag.level == aurora_lexer::DiagnosticLevel::Error {
+            has_errors = true;
+        }
+    }
+    if has_errors {
+        eprintln!("AOT build aborted due to lexical errors.");
+        return 1;
+    }
+
+    let mut parser = aurora_parser::Parser::new(tokens);
+    let program = match parser.parse_program() {
+        Ok(program) => program,
+        Err(err) => {
+            let diag = aurora_lexer::Diagnostic::error(err.to_string(), err.span());
+            eprint!("{}", diag.render(&source_file));
+            return 1;
+        }
+    };
+
+    let mut analyzer = aurora_sema::SemanticAnalyzer::new();
+    if let Err(errors) = analyzer.analyze_program(&program) {
+        for error in errors {
+            eprint!("{}", error.to_diagnostic().render(&source_file));
+        }
+        eprintln!("AOT build aborted due to semantic/type errors.");
+        return 1;
+    }
+
+    let output_path = output.map_or_else(
+        || {
+            let mut out = PathBuf::from(path);
+            out.set_extension(if cfg!(windows) { "exe" } else { "bin" });
+            out
+        },
+        Path::to_path_buf,
+    );
+
+    if emit_llvm {
+        match aurora_codegen::generate_ir(&program, target) {
+            Ok(ir) => {
+                let ir_path = output_path.with_extension("ll");
+                if let Err(err) = fs::write(&ir_path, ir) {
+                    eprintln!("Failed to write LLVM IR '{}': {err}", ir_path.display());
+                    return 1;
+                }
+                println!("Wrote LLVM IR to '{}'", ir_path.display());
+            }
+            Err(err) => {
+                eprintln!("LLVM IR generation failed: {err}");
+                return 1;
+            }
+        }
+    }
+
+    let options = aurora_codegen::NativeOptions {
+        opt_level: opt,
+        target: target.map(ToString::to_string),
+        lto,
+    };
+
+    match aurora_codegen::compile_native(&program, &output_path, &options) {
+        Ok(()) => {
+            println!(
+                "Compiled '{}' -> '{}' (native AOT, -O{}, lto={lto})",
+                path.display(),
+                output_path.display(),
+                opt.min(3)
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("Native compilation failed: {err}");
+            1
+        }
+    }
 }
 
 fn check_file(path: &Path) -> i32 {
