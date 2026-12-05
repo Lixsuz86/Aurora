@@ -64,12 +64,12 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 - [x] Performans profilleme ve mikro benchmark altyapısı (Criterion).
 
 ### Faz 6: Aurora CLI & Geliştirici Deneyimi (DX)
-- [ ] `aurora run <file.au>`: Hızlı çalıştırma modu.
-- [ ] `aurora build <file.au>`: Derleme modu.
-- [ ] `aurora repl`: İnteraktif kabuk (Read-Eval-Print Loop).
-- [ ] `aurora check`: Hızlı söz dizimi ve tip denetimi (kod çalıştırmadan).
-- [ ] `aurora fmt`: Kod biçimlendirici.
-- [ ] Kapsamlı entegrasyon test takımı ve örnek Aurora programları (`examples/`).
+- [x] `aurora run <file.au>`: Hızlı çalıştırma modu.
+- [x] `aurora build <file.au>`: Derleme modu.
+- [x] `aurora repl`: İnteraktif kabuk (Read-Eval-Print Loop).
+- [x] `aurora check`: Hızlı söz dizimi ve tip denetimi (kod çalıştırmadan).
+- [x] `aurora fmt`: Kod biçimlendirici.
+- [x] Kapsamlı entegrasyon test takımı ve örnek Aurora programları (`examples/`).
 
 ### Faz 7: Standart Kütüphane (Aurora Core / Stdlib)
 - [ ] Giriş/Çıkış (I/O, dosya işlemleri, konsol renklendirme).

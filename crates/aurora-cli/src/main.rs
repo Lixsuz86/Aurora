@@ -1,24 +1,30 @@
-//! Aurora CLI entrypoint.
+//! Aurora CLI entrypoint and command runner.
 
 mod cli;
+mod formatter;
+mod repl;
 
 use clap::Parser as ClapParser;
 use cli::{Cli, Commands};
+use repl::Repl;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
+use std::rc::Rc;
 
 fn main() {
     let args = Cli::parse();
 
     let exit_code = match args.command {
-        Some(Commands::Run { file, args: _ }) => run_file(&file),
+        Some(Commands::Run { file, disasm, args }) => run_file(&file, disasm, &args),
         Some(Commands::Build {
             file,
             output,
-            optimize,
-        }) => build_file(&file, output.as_deref(), optimize),
+            optimize: _,
+            disasm,
+        }) => build_file(&file, output.as_deref(), disasm),
         Some(Commands::Check { file }) => check_file(&file),
+        Some(Commands::Fmt { files, check }) => fmt_files(&files, check),
         Some(Commands::Repl) => run_repl(),
         Some(Commands::Version) => {
             print_banner();
@@ -26,7 +32,7 @@ fn main() {
         }
         None => {
             if let Some(file) = args.file {
-                run_file(&file)
+                run_file(&file, false, &[])
             } else {
                 print_banner();
                 println!("Use `aurora --help` to view available commands.\n");
@@ -55,11 +61,136 @@ fn print_banner() {
     );
 }
 
-fn run_file(path: &Path) -> i32 {
+fn run_file(path: &Path, show_disasm: bool, _args: &[String]) -> i32 {
+    // If running a precompiled bytecode bundle (*.aub)
+    if path.extension().and_then(|s| s.to_str()) == Some("aub") {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Error reading bytecode file '{}': {err}", path.display());
+                return 1;
+            }
+        };
+
+        let func = match aurora_vm::deserialize_function(&bytes) {
+            Ok(f) => Rc::new(f),
+            Err(err) => {
+                eprintln!("Error loading bytecode file '{}': {err}", path.display());
+                return 1;
+            }
+        };
+
+        if show_disasm {
+            println!("{}", func.chunk.disassemble(&func.name));
+        }
+
+        let mut vm = aurora_vm::Vm::new();
+        match vm.run_main(func) {
+            Ok(val) => {
+                if val != aurora_vm::Value::Nil {
+                    println!("Result: {val}");
+                }
+                0
+            }
+            Err(err) => {
+                eprintln!("Runtime error: {err}");
+                1
+            }
+        }
+    } else {
+        // Source file (*.au) execution
+        let source = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("Error reading source file '{}': {err}", path.display());
+                return 1;
+            }
+        };
+
+        let file_id = aurora_ast::FileId(0);
+        let source_file = aurora_ast::SourceFile::new(
+            file_id,
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            &source,
+            Some(path.to_path_buf()),
+        );
+
+        // Lexical Analysis
+        let mut lexer = aurora_lexer::Lexer::new(&source);
+        let tokens = lexer.tokenize();
+
+        let mut has_lex_errors = false;
+        for diag in lexer.diagnostics() {
+            eprint!("{}", diag.render(&source_file));
+            if diag.level == aurora_lexer::DiagnosticLevel::Error {
+                has_lex_errors = true;
+            }
+        }
+        if has_lex_errors {
+            eprintln!("Execution aborted due to lexical errors.");
+            return 1;
+        }
+
+        // Parsing
+        let mut parser = aurora_parser::Parser::new(tokens);
+        let program = match parser.parse_program() {
+            Ok(prog) => prog,
+            Err(err) => {
+                let diag = aurora_lexer::Diagnostic::error(err.to_string(), err.span());
+                eprint!("{}", diag.render(&source_file));
+                return 1;
+            }
+        };
+
+        // Semantic Analysis & Type Checking
+        let mut analyzer = aurora_sema::SemanticAnalyzer::new();
+        if let Err(sema_errors) = analyzer.analyze_program(&program) {
+            for err in sema_errors {
+                eprint!("{}", err.to_diagnostic().render(&source_file));
+            }
+            eprintln!("Execution aborted due to semantic/type errors.");
+            return 1;
+        }
+
+        // Bytecode Compilation
+        let mut compiler = aurora_vm::BytecodeCompiler::new();
+        let compiled_function = match compiler.compile(&program) {
+            Ok(func) => func,
+            Err(err) => {
+                eprintln!("Bytecode compilation error: {err}");
+                return 1;
+            }
+        };
+
+        if show_disasm {
+            println!(
+                "{}",
+                compiled_function.chunk.disassemble(&compiled_function.name)
+            );
+        }
+
+        // Virtual Machine Execution
+        let mut vm = aurora_vm::Vm::new();
+        match vm.run_main(compiled_function) {
+            Ok(val) => {
+                if val != aurora_vm::Value::Nil {
+                    println!("Result: {val}");
+                }
+                0
+            }
+            Err(err) => {
+                eprintln!("Runtime error: {err}");
+                1
+            }
+        }
+    }
+}
+
+fn build_file(path: &Path, output: Option<&Path>, show_disasm: bool) -> i32 {
     let source = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("Error: Cannot read source file '{}': {err}", path.display());
+            eprintln!("Error reading source file '{}': {err}", path.display());
             return 1;
         }
     };
@@ -72,27 +203,9 @@ fn run_file(path: &Path) -> i32 {
         Some(path.to_path_buf()),
     );
 
-    println!("Running Aurora file: {}", path.display());
-
-    // Tokenization
     let mut lexer = aurora_lexer::Lexer::new(&source);
     let tokens = lexer.tokenize();
 
-    // Check lexical diagnostics
-    let mut has_lex_errors = false;
-    for diag in lexer.diagnostics() {
-        eprint!("{}", diag.render(&source_file));
-        if diag.level == aurora_lexer::DiagnosticLevel::Error {
-            has_lex_errors = true;
-        }
-    }
-
-    if has_lex_errors {
-        eprintln!("Execution aborted due to lexical errors.");
-        return 1;
-    }
-
-    // Parsing
     let mut parser = aurora_parser::Parser::new(tokens);
     let program = match parser.parse_program() {
         Ok(prog) => prog,
@@ -103,55 +216,58 @@ fn run_file(path: &Path) -> i32 {
         }
     };
 
-    println!(
-        "Successfully parsed {} items and {} statements.",
-        program.items.len(),
-        program.statements.len()
-    );
-
-    // Semantic Analysis & Type Checking
     let mut analyzer = aurora_sema::SemanticAnalyzer::new();
     if let Err(sema_errors) = analyzer.analyze_program(&program) {
         for err in sema_errors {
             eprint!("{}", err.to_diagnostic().render(&source_file));
         }
-        eprintln!("Execution aborted due to semantic/type errors.");
         return 1;
     }
 
-    // Bytecode Compilation
     let mut compiler = aurora_vm::BytecodeCompiler::new();
-    let compiled_function = match compiler.compile(&program) {
-        Ok(func) => func,
+    let compiled = match compiler.compile(&program) {
+        Ok(c) => c,
         Err(err) => {
-            eprintln!("Bytecode compilation error: {err}");
+            eprintln!("Compilation error: {err}");
             return 1;
         }
     };
 
-    // Virtual Machine Execution
-    let mut vm = aurora_vm::Vm::new();
-    match vm.run_main(compiled_function) {
-        Ok(val) => {
-            if val != aurora_vm::Value::Nil {
-                println!("Result: {val}");
-            }
-            0
-        }
-        Err(err) => {
-            eprintln!("Runtime error: {err}");
-            1
-        }
+    if show_disasm {
+        println!("{}", compiled.chunk.disassemble(&compiled.name));
     }
-}
 
-fn build_file(path: &Path, output: Option<&Path>, optimize: bool) -> i32 {
-    println!(
-        "Building Aurora file {} (Output: {:?}, Optimize: {optimize})",
-        path.display(),
-        output.map(Path::display)
+    let output_path = output.map_or_else(
+        || {
+            let mut out = PathBuf::from(path);
+            out.set_extension("aub");
+            out
+        },
+        Path::to_path_buf,
     );
-    // Future compiler pipeline integration
+
+    let serialized = match aurora_vm::serialize_function(&compiled) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("Serialization error: {err}");
+            return 1;
+        }
+    };
+
+    if let Err(err) = fs::write(&output_path, &serialized) {
+        eprintln!(
+            "Failed to write output file '{}': {err}",
+            output_path.display()
+        );
+        return 1;
+    }
+
+    println!(
+        "Compiled '{}' -> '{}' ({} bytes)",
+        path.display(),
+        output_path.display(),
+        serialized.len()
+    );
     0
 }
 
@@ -198,7 +314,6 @@ fn check_file(path: &Path) -> i32 {
         }
     };
 
-    // Semantic Analysis & Type Checking
     let mut analyzer = aurora_sema::SemanticAnalyzer::new();
     if let Err(sema_errors) = analyzer.analyze_program(&program) {
         for err in sema_errors {
@@ -216,11 +331,35 @@ fn check_file(path: &Path) -> i32 {
     0
 }
 
+fn fmt_files(files: &[PathBuf], check_only: bool) -> i32 {
+    if files.is_empty() {
+        eprintln!("Error: No files specified to format.");
+        return 1;
+    }
+
+    let mut all_formatted = true;
+    for file in files {
+        match formatter::format_file(file, check_only) {
+            Ok(true) => {
+                if !check_only {
+                    println!("Formatted: {}", file.display());
+                }
+            }
+            Ok(false) => {
+                println!("Unformatted: {}", file.display());
+                all_formatted = false;
+            }
+            Err(err) => {
+                eprintln!("Error formatting '{}': {err}", file.display());
+                all_formatted = false;
+            }
+        }
+    }
+
+    i32::from(check_only && !all_formatted)
+}
+
 fn run_repl() -> i32 {
-    println!(
-        "Aurora REPL v{} (type 'exit' to quit)",
-        env!("CARGO_PKG_VERSION")
-    );
-    // REPL loop implementation will expand in Faz 6
-    0
+    let mut repl = Repl::new();
+    repl.run()
 }

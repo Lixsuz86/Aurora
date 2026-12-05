@@ -1,0 +1,59 @@
+// Aurora Phase 6 - Algorithms & Data Processing Showcase
+
+fn bubble_sort(arr: [i64]) -> [i64] {
+    let n: i64 = len(arr);
+    let mut i: i64 = 0;
+    while i < n {
+        let mut j: i64 = 0;
+        while j < n - i - 1 {
+            if arr[j] > arr[j + 1] {
+                let temp: i64 = arr[j];
+                arr[j] = arr[j + 1];
+                arr[j + 1] = temp;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return arr;
+}
+
+fn binary_search(arr: [i64], target: i64) -> i64 {
+    let mut low: i64 = 0;
+    let mut high: i64 = len(arr) - 1;
+
+    while low <= high {
+        let mid: i64 = low + (high - low) / 2;
+        if arr[mid] == target {
+            return mid;
+        } else if arr[mid] < target {
+            low = mid + 1;
+        } else {
+            high = mid - 1;
+        }
+    }
+    return -1;
+}
+
+fn main() {
+    println("=== Aurora Algorithms Suite ===");
+
+    let data: [i64] = [64, 34, 25, 12, 22, 11, 90];
+    println("Original array:", data);
+
+    let sorted: [i64] = bubble_sort(data);
+    println("Sorted array:  ", sorted);
+
+    assert_eq(sorted[0], 11);
+    assert_eq(sorted[6], 90);
+
+    let idx22: i64 = binary_search(sorted, 22);
+    println("Index of 22:   ", idx22);
+    assert_eq(idx22, 2);
+
+    let idx99: i64 = binary_search(sorted, 99);
+    println("Index of 99:   ", idx99);
+    assert_eq(idx99, -1);
+
+    println("Algorithms demo completed successfully!");
+}

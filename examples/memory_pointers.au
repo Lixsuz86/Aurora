@@ -21,4 +21,3 @@ fn main() {
     assert(result == 3405691582, "Pointer read must match written value");
     println("Pointer verification: PASSED!");
 }
-

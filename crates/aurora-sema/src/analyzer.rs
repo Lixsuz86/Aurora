@@ -10,7 +10,7 @@ use aurora_ast::{
 use std::collections::HashMap;
 
 /// Semantic analyzer that validates types, scoping, mutability, and safety rules.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SemanticAnalyzer {
     symbol_table: SymbolTable,
     struct_defs: HashMap<String, Vec<(String, Type)>>,
@@ -51,7 +51,13 @@ impl SemanticAnalyzer {
     }
 
     /// Performs full 2-pass semantic analysis on a Program AST.
+    ///
+    /// The analyzer can be reused across calls (for example by an interactive
+    /// REPL): previously declared symbols stay visible and any errors collected
+    /// by an earlier run are discarded at the start of the new analysis.
     pub fn analyze_program(&mut self, program: &Program) -> Result<(), Vec<SemanticError>> {
+        self.errors.clear();
+
         // Pass 1: Collect declarations (structs, enums, functions, types)
         for item in &program.items {
             self.collect_declaration(item);
@@ -588,6 +594,19 @@ impl SemanticAnalyzer {
                             self.check_expr(arg);
                         }
                         return Type::Unit;
+                    }
+                    if ident.name == "len" {
+                        if args.len() != 1 {
+                            self.errors.push(SemanticError::ArityMismatch {
+                                expected: 1,
+                                found: args.len(),
+                                span: expr.span,
+                            });
+                        }
+                        for arg in args {
+                            self.check_expr(arg);
+                        }
+                        return Type::I64;
                     }
                 }
 

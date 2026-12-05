@@ -752,6 +752,26 @@ impl BytecodeCompiler {
 
     /// Compiles an entire AST `Program` into a top-level executable function.
     pub fn compile(&mut self, program: &Program) -> Result<Rc<CompiledFunction>, CompileError> {
+        Self::compile_program(program, false)
+    }
+
+    /// Compiles a single interactive REPL chunk.
+    ///
+    /// Unlike [`Self::compile`], the value of a trailing expression statement is
+    /// kept as the chunk result (so the REPL can print it) and a `main`
+    /// function is never invoked automatically.
+    pub fn compile_repl(
+        &mut self,
+        program: &Program,
+    ) -> Result<Rc<CompiledFunction>, CompileError> {
+        Self::compile_program(program, true)
+    }
+
+    /// Shared implementation for script and REPL compilation.
+    fn compile_program(
+        program: &Program,
+        repl_mode: bool,
+    ) -> Result<Rc<CompiledFunction>, CompileError> {
         let mut script_compiler = FunctionCompiler::new("<script>", 0, false);
         let line = 1;
 
@@ -769,9 +789,29 @@ impl BytecodeCompiler {
             }
         }
 
-        // Pass 2: Compile top-level statements
-        for stmt in &program.statements {
+        // Pass 2: Compile top-level statements. In REPL mode the final
+        // expression statement becomes the chunk result instead of being
+        // discarded.
+        let stmt_count = program.statements.len();
+        let mut has_result = false;
+
+        for (i, stmt) in program.statements.iter().enumerate() {
+            if repl_mode && i + 1 == stmt_count {
+                if let StmtKind::Expr(expr) = &stmt.kind {
+                    script_compiler.compile_expr(expr)?;
+                    has_result = true;
+                    break;
+                }
+            }
             script_compiler.compile_stmt(stmt)?;
+        }
+
+        if repl_mode {
+            if !has_result {
+                script_compiler.emit_op(OpCode::Nil, line);
+            }
+            script_compiler.emit_op(OpCode::Return, line);
+            return Ok(Rc::new(script_compiler.finish()));
         }
 
         // Pass 3: If a `main` function is defined and not explicitly called, invoke it
@@ -861,5 +901,52 @@ mod tests {
         assert_eq!(result, Value::Nil);
         assert_eq!(vm.globals.get("x"), Some(&Value::Int(10)));
         assert_eq!(vm.globals.get("y"), Some(&Value::Int(32)));
+    }
+
+    #[test]
+    fn test_compile_repl_returns_trailing_expression() {
+        let mut compiler = BytecodeCompiler::new();
+        let dummy_span = Span::new(0, 0);
+
+        // let x = 10; x + 32
+        let program = Program {
+            items: vec![],
+            statements: vec![
+                Stmt::new(
+                    StmtKind::Let {
+                        name: Ident::new("x", dummy_span),
+                        type_annotation: None,
+                        initializer: Some(Expr::new(
+                            ExprKind::Literal(Literal::Int(10)),
+                            dummy_span,
+                        )),
+                        is_mutable: false,
+                    },
+                    dummy_span,
+                ),
+                Stmt::new(
+                    StmtKind::Expr(Expr::new(
+                        ExprKind::Binary {
+                            op: BinaryOp::Add,
+                            left: Box::new(Expr::new(
+                                ExprKind::Variable(Ident::new("x", dummy_span)),
+                                dummy_span,
+                            )),
+                            right: Box::new(Expr::new(
+                                ExprKind::Literal(Literal::Int(32)),
+                                dummy_span,
+                            )),
+                        },
+                        dummy_span,
+                    )),
+                    dummy_span,
+                ),
+            ],
+        };
+
+        let compiled = compiler.compile_repl(&program).unwrap();
+        let mut vm = Vm::new();
+        let result = vm.run_main(compiled).unwrap();
+        assert_eq!(result, Value::Int(42));
     }
 }

@@ -45,4 +45,3 @@ fn main() {
     assert(res_rec == res_iter, "Calculations must match!");
     println("Verification: PASSED!");
 }
-

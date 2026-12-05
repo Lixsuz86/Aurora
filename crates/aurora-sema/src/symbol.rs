@@ -107,7 +107,7 @@ impl Scope {
 }
 
 /// Hierarchical Symbol Table supporting nested lexical scopes and type lookup.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SymbolTable {
     scopes: Vec<Scope>,
 }
@@ -168,6 +168,27 @@ impl Default for SymbolTable {
             "assert_eq",
             vec![Type::Unknown, Type::Unknown],
             Type::Unit,
+            false,
+            Span::default(),
+        ));
+        root.insert(Symbol::new_fn(
+            "len",
+            vec![Type::Unknown],
+            Type::I64,
+            false,
+            Span::default(),
+        ));
+        root.insert(Symbol::new_fn(
+            "push",
+            vec![Type::Unknown, Type::Unknown],
+            Type::Unit,
+            false,
+            Span::default(),
+        ));
+        root.insert(Symbol::new_fn(
+            "pop",
+            vec![Type::Unknown],
+            Type::Unknown,
             false,
             Span::default(),
         ));
