@@ -221,6 +221,16 @@ pub enum PatternKind {
     Variable(Ident),
     Tuple(Vec<Pattern>),
     Path(Vec<Ident>),
+    /// Tuple enum variant pattern, e.g. `Option::Some(value)`.
+    EnumTuple {
+        path: Vec<Ident>,
+        patterns: Vec<Pattern>,
+    },
+    /// Struct enum variant pattern, e.g. `Shape::Circle { radius }`.
+    EnumStruct {
+        path: Vec<Ident>,
+        fields: Vec<(Ident, Pattern)>,
+    },
     Or(Vec<Pattern>),
 }
 
@@ -271,6 +281,11 @@ pub enum ExprKind {
     },
     Array(Vec<Expr>),
     Tuple(Vec<Expr>),
+    /// Struct or struct-enum-variant literal, e.g. `Point { x: 1, y: 2 }`.
+    StructLiteral {
+        path: Vec<Ident>,
+        fields: Vec<(Ident, Expr)>,
+    },
     Block(Block),
     If {
         condition: Box<Expr>,

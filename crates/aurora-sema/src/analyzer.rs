@@ -4,8 +4,8 @@ use crate::error::SemanticError;
 use crate::symbol::{Symbol, SymbolKind, SymbolTable};
 use crate::types::Type;
 use aurora_ast::{
-    BinaryOp, Block, Expr, ExprKind, FunctionDecl, Item, ItemKind, Literal, MatchArm, Program,
-    Stmt, StmtKind, UnaryOp,
+    BinaryOp, Block, Expr, ExprKind, FunctionDecl, Item, ItemKind, Literal, MatchArm, Pattern,
+    Program, Stmt, StmtKind, UnaryOp,
 };
 use std::collections::HashMap;
 
@@ -15,6 +15,8 @@ pub struct SemanticAnalyzer {
     symbol_table: SymbolTable,
     struct_defs: HashMap<String, Vec<(String, Type)>>,
     enum_defs: HashMap<String, Vec<(String, Vec<Type>)>>,
+    /// Methods declared in `impl` blocks, keyed by target type and method name.
+    methods: HashMap<String, HashMap<String, Type>>,
     current_return_type: Option<Type>,
     unsafe_depth: usize,
     errors: Vec<SemanticError>,
@@ -26,6 +28,7 @@ impl Default for SemanticAnalyzer {
             symbol_table: SymbolTable::new(),
             struct_defs: HashMap::new(),
             enum_defs: HashMap::new(),
+            methods: HashMap::new(),
             current_return_type: None,
             unsafe_depth: 0,
             errors: Vec::new(),
@@ -58,9 +61,25 @@ impl SemanticAnalyzer {
     pub fn analyze_program(&mut self, program: &Program) -> Result<(), Vec<SemanticError>> {
         self.errors.clear();
 
-        // Pass 1: Collect declarations (structs, enums, functions, types)
+        // Pass 1a: Collect nominal type declarations first so functions can
+        // resolve parameter and return types to the correct Struct/Enum kind.
         for item in &program.items {
-            self.collect_declaration(item);
+            if matches!(
+                item.kind,
+                ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_)
+            ) {
+                self.collect_declaration(item);
+            }
+        }
+
+        // Pass 1b: Collect functions, impl methods, and foreign declarations.
+        for item in &program.items {
+            if !matches!(
+                item.kind,
+                ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_)
+            ) {
+                self.collect_declaration(item);
+            }
         }
 
         // Pass 2: Type check item bodies
@@ -140,9 +159,12 @@ impl SemanticAnalyzer {
                 let params = func
                     .params
                     .iter()
-                    .map(|p| Type::from_ast(&p.type_annotation))
+                    .map(|p| self.resolve_type(&p.type_annotation))
                     .collect::<Vec<_>>();
-                let return_type = func.return_type.as_ref().map_or(Type::Unit, Type::from_ast);
+                let return_type = func
+                    .return_type
+                    .as_ref()
+                    .map_or(Type::Unit, |ty| self.resolve_type(ty));
 
                 self.symbol_table.insert(Symbol::new_fn(
                     func.name.name.clone(),
@@ -170,9 +192,12 @@ impl SemanticAnalyzer {
                     let params = func
                         .params
                         .iter()
-                        .map(|p| Type::from_ast(&p.type_annotation))
+                        .map(|p| self.resolve_type(&p.type_annotation))
                         .collect::<Vec<_>>();
-                    let return_type = func.return_type.as_ref().map_or(Type::Unit, Type::from_ast);
+                    let return_type = func
+                        .return_type
+                        .as_ref()
+                        .map_or(Type::Unit, |ty| self.resolve_type(ty));
                     self.symbol_table.insert(Symbol::new_fn(
                         func.name.name.clone(),
                         params,
@@ -182,16 +207,72 @@ impl SemanticAnalyzer {
                     ));
                 }
             }
-            ItemKind::Trait(_) | ItemKind::Impl(_) | ItemKind::Use(_) => {
+            ItemKind::Trait(_) | ItemKind::Use(_) => {
                 // Handled in subsequent passes
             }
+            ItemKind::Impl(impl_decl) => {
+                let Some(type_name) = impl_target_name(&impl_decl.target_type) else {
+                    return;
+                };
+                let mut signatures = Vec::new();
+                for method in &impl_decl.methods {
+                    let has_self = method
+                        .params
+                        .first()
+                        .is_some_and(|param| param.name.name == "self");
+                    let param_types = method
+                        .params
+                        .iter()
+                        .skip(usize::from(has_self))
+                        .map(|p| self.resolve_type(&p.type_annotation))
+                        .collect();
+                    let return_type = method
+                        .return_type
+                        .as_ref()
+                        .map_or(Type::Unit, |ty| self.resolve_type(ty));
+                    signatures.push((
+                        method.name.name.clone(),
+                        Type::Function {
+                            params: param_types,
+                            return_type: Box::new(return_type),
+                            is_unsafe: method.is_unsafe,
+                        },
+                    ));
+                }
+                let methods = self.methods.entry(type_name).or_default();
+                for (name, ty) in signatures {
+                    methods.insert(name, ty);
+                }
+            }
         }
+    }
+
+    /// Resolves a syntactic type, replacing bare custom names with the full
+    /// struct or enum definition collected in pass 1.
+    fn resolve_type(&self, ty: &aurora_ast::TypeExpr) -> Type {
+        let base = Type::from_ast(ty);
+        if let Type::Struct { name, fields } = &base {
+            if fields.is_empty() {
+                if let Some(fields) = self.struct_defs.get(name) {
+                    return Type::Struct {
+                        name: name.clone(),
+                        fields: fields.clone(),
+                    };
+                }
+                if let Some(variants) = self.enum_defs.get(name) {
+                    return Type::Enum {
+                        name: name.clone(),
+                        variants: variants.clone(),
+                    };
+                }
+            }
+        }
+        base
     }
 
     // =========================================================================
     // Pass 2: Type and Safety Checking
     // =========================================================================
-
     fn check_item_body(&mut self, item: &Item) {
         match &item.kind {
             ItemKind::Function(func) => self.check_function(func),
@@ -205,7 +286,10 @@ impl SemanticAnalyzer {
     }
 
     fn check_function(&mut self, func: &FunctionDecl) {
-        let return_type = func.return_type.as_ref().map_or(Type::Unit, Type::from_ast);
+        let return_type = func
+            .return_type
+            .as_ref()
+            .map_or(Type::Unit, |ty| self.resolve_type(ty));
 
         let old_return_type = self.current_return_type.replace(return_type.clone());
         let old_unsafe = self.unsafe_depth;
@@ -217,7 +301,7 @@ impl SemanticAnalyzer {
 
         // Register parameters in function scope
         for param in &func.params {
-            let pty = Type::from_ast(&param.type_annotation);
+            let pty = self.resolve_type(&param.type_annotation);
             self.symbol_table.insert(Symbol::new_var(
                 param.name.name.clone(),
                 pty,
@@ -255,7 +339,7 @@ impl SemanticAnalyzer {
                 initializer,
                 is_mutable,
             } => {
-                let declared_type = type_annotation.as_ref().map(Type::from_ast);
+                let declared_type = type_annotation.as_ref().map(|ty| self.resolve_type(ty));
                 let init_type = initializer.as_ref().map(|e| self.check_expr(e));
 
                 let final_type = match (declared_type, init_type) {
@@ -287,7 +371,7 @@ impl SemanticAnalyzer {
                 type_annotation,
                 initializer,
             } => {
-                let declared_type = type_annotation.as_ref().map(Type::from_ast);
+                let declared_type = type_annotation.as_ref().map(|ty| self.resolve_type(ty));
                 let actual = self.check_expr(initializer);
 
                 let final_type = match declared_type {
@@ -649,6 +733,89 @@ impl SemanticAnalyzer {
                     }
                 }
 
+                // Method call: `receiver.method(args)`.
+                if let ExprKind::MemberAccess { object, member } = &callee.kind {
+                    let obj_ty = self.check_expr(object);
+                    let type_name = match &obj_ty {
+                        Type::Struct { name, .. } | Type::Enum { name, .. } => Some(name.clone()),
+                        _ => None,
+                    };
+                    if let Some(type_name) = type_name {
+                        let method = self
+                            .methods
+                            .get(&type_name)
+                            .and_then(|methods| methods.get(&member.name))
+                            .cloned();
+                        if let Some(Type::Function {
+                            params,
+                            return_type,
+                            is_unsafe,
+                        }) = method
+                        {
+                            if is_unsafe && self.unsafe_depth == 0 {
+                                self.errors.push(SemanticError::UnsafeRequired {
+                                    operation: "call to unsafe method".into(),
+                                    span: expr.span,
+                                });
+                            }
+                            if args.len() != params.len() {
+                                self.errors.push(SemanticError::ArityMismatch {
+                                    expected: params.len(),
+                                    found: args.len(),
+                                    span: expr.span,
+                                });
+                            }
+                            for (arg, param_ty) in args.iter().zip(params.iter()) {
+                                let arg_ty = self.check_expr(arg);
+                                if !arg_ty.can_coerce_to(param_ty) {
+                                    self.errors.push(SemanticError::TypeMismatch {
+                                        expected: param_ty.clone(),
+                                        found: arg_ty,
+                                        span: arg.span,
+                                    });
+                                }
+                            }
+                            return *return_type;
+                        }
+                    }
+                }
+
+                // Tuple / unit enum variant construction: `Enum::Variant(args)`.
+                if let ExprKind::Path(path) = &callee.kind {
+                    if path.len() >= 2 {
+                        let variants = self.enum_defs.get(&path[0].name).cloned();
+                        if let Some(variants) = variants {
+                            let payload = variants
+                                .iter()
+                                .find(|(name, _)| name == &path[1].name)
+                                .map(|(_, payload)| payload.clone());
+                            if let Some(payload) = payload {
+                                if args.len() != payload.len() {
+                                    self.errors.push(SemanticError::ArityMismatch {
+                                        expected: payload.len(),
+                                        found: args.len(),
+                                        span: expr.span,
+                                    });
+                                }
+                                for (arg, param_ty) in args.iter().zip(payload.iter()) {
+                                    let arg_ty = self.check_expr(arg);
+                                    if !arg_ty.can_coerce_to(param_ty) {
+                                        self.errors.push(SemanticError::TypeMismatch {
+                                            expected: param_ty.clone(),
+                                            found: arg_ty,
+                                            span: arg.span,
+                                        });
+                                    }
+                                }
+                                return Type::Enum {
+                                    name: path[0].name.clone(),
+                                    variants,
+                                };
+                            }
+                        }
+                    }
+                }
+
                 let callee_ty = self.check_expr(callee);
                 match callee_ty {
                     Type::Function {
@@ -777,6 +944,62 @@ impl SemanticAnalyzer {
             ExprKind::Tuple(elements) => {
                 let types = elements.iter().map(|e| self.check_expr(e)).collect();
                 Type::Tuple(types)
+            }
+            ExprKind::StructLiteral { path, fields } => {
+                let name = path.first().map_or_else(String::new, |id| id.name.clone());
+
+                if path.len() >= 2 {
+                    // Struct enum variant: `Enum::Variant { field: value }`.
+                    let variants = self.enum_defs.get(&name).cloned();
+                    if let Some(variants) = variants {
+                        if variants.iter().any(|(variant, _)| variant == &path[1].name) {
+                            for (_, value) in fields {
+                                self.check_expr(value);
+                            }
+                            return Type::Enum { name, variants };
+                        }
+                    }
+                    self.errors.push(SemanticError::UndefinedVariable {
+                        name,
+                        span: path[0].span,
+                    });
+                    return Type::Unknown;
+                }
+
+                let declared = self.struct_defs.get(&name).cloned();
+                if let Some(declared) = declared {
+                    for (field_name, value) in fields {
+                        let value_ty = self.check_expr(value);
+                        match declared.iter().find(|(n, _)| n == &field_name.name) {
+                            Some((_, field_ty)) => {
+                                if !value_ty.can_coerce_to(field_ty) {
+                                    self.errors.push(SemanticError::TypeMismatch {
+                                        expected: field_ty.clone(),
+                                        found: value_ty,
+                                        span: value.span,
+                                    });
+                                }
+                            }
+                            None => self.errors.push(SemanticError::NoSuchField {
+                                struct_name: name.clone(),
+                                field_name: field_name.name.clone(),
+                                span: field_name.span,
+                            }),
+                        }
+                    }
+                    Type::Struct {
+                        name,
+                        fields: declared,
+                    }
+                } else {
+                    for (_, value) in fields {
+                        self.check_expr(value);
+                    }
+                    Type::Struct {
+                        name,
+                        fields: Vec::new(),
+                    }
+                }
             }
             ExprKind::Block(block) => self.check_block(block),
             ExprKind::If {
@@ -1039,6 +1262,18 @@ impl SemanticAnalyzer {
                     ident.span,
                 ));
             }
+            aurora_ast::PatternKind::Tuple(patterns)
+            | aurora_ast::PatternKind::EnumTuple { patterns, .. }
+            | aurora_ast::PatternKind::Or(patterns) => {
+                for pattern in patterns {
+                    self.bind_pattern_variables(pattern);
+                }
+            }
+            aurora_ast::PatternKind::EnumStruct { fields, .. } => {
+                for (_, pattern) in fields {
+                    self.bind_pattern_variables(pattern);
+                }
+            }
             _ => {}
         }
 
@@ -1052,6 +1287,45 @@ impl SemanticAnalyzer {
                 });
             }
         }
+    }
+
+    /// Registers every variable bound by a (possibly nested) pattern.
+    fn bind_pattern_variables(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            aurora_ast::PatternKind::Variable(ident) => {
+                self.symbol_table.insert(Symbol::new_var(
+                    ident.name.clone(),
+                    Type::Unknown,
+                    false,
+                    ident.span,
+                ));
+            }
+            aurora_ast::PatternKind::Tuple(patterns)
+            | aurora_ast::PatternKind::EnumTuple { patterns, .. }
+            | aurora_ast::PatternKind::Or(patterns) => {
+                for pattern in patterns {
+                    self.bind_pattern_variables(pattern);
+                }
+            }
+            aurora_ast::PatternKind::EnumStruct { fields, .. } => {
+                for (_, pattern) in fields {
+                    self.bind_pattern_variables(pattern);
+                }
+            }
+            aurora_ast::PatternKind::Wildcard
+            | aurora_ast::PatternKind::Literal(_)
+            | aurora_ast::PatternKind::Path(_) => {}
+        }
+    }
+}
+
+/// Extracts the nominal type name from an impl target type.
+fn impl_target_name(ty: &aurora_ast::TypeExpr) -> Option<String> {
+    use aurora_ast::TypeExprKind;
+    match &ty.kind {
+        TypeExprKind::Named(ident) => Some(ident.name.clone()),
+        TypeExprKind::Generic { name, .. } => Some(name.name.clone()),
+        _ => None,
     }
 }
 

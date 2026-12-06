@@ -3,9 +3,10 @@
 use crate::opcode::{CastKind, Chunk, OpCode};
 use crate::value::{CompiledFunction, Value};
 use aurora_ast::ast::{
-    AssignOp, BinaryOp, Block, Expr, ExprKind, FunctionDecl, ItemKind, Literal, PatternKind,
-    Program, Stmt, StmtKind, TypeExpr, TypeExprKind, UnaryOp,
+    AssignOp, BinaryOp, Block, Expr, ExprKind, FunctionDecl, Ident, ItemKind, Literal, Pattern,
+    PatternKind, Program, Stmt, StmtKind, TypeExpr, TypeExprKind, UnaryOp,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use thiserror::Error;
 
@@ -42,6 +43,71 @@ struct LoopContext {
     break_jumps: Vec<usize>,
 }
 
+/// Compile-time shape of an enum variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnumVariantShape {
+    Unit,
+    Tuple(usize),
+    Struct(Vec<String>),
+}
+
+/// Declaration metadata collected before bytecode emission so literals,
+/// enum variants, and match patterns can be resolved without re-walking the
+/// whole program for every expression.
+#[derive(Debug, Default, Clone)]
+struct ProgramTypes {
+    structs: HashMap<String, Vec<String>>,
+    enums: HashMap<String, HashMap<String, EnumVariantShape>>,
+}
+
+impl ProgramTypes {
+    fn collect(program: &Program) -> Self {
+        let mut types = Self::default();
+        for item in &program.items {
+            match &item.kind {
+                ItemKind::Struct(decl) => {
+                    types.structs.insert(
+                        decl.name.name.clone(),
+                        decl.fields.iter().map(|f| f.name.name.clone()).collect(),
+                    );
+                }
+                ItemKind::Enum(decl) => {
+                    let variants = decl
+                        .variants
+                        .iter()
+                        .map(|variant| {
+                            let shape = match &variant.kind {
+                                aurora_ast::ast::EnumVariantKind::Unit => EnumVariantShape::Unit,
+                                aurora_ast::ast::EnumVariantKind::Tuple(payload) => {
+                                    EnumVariantShape::Tuple(payload.len())
+                                }
+                                aurora_ast::ast::EnumVariantKind::Struct(fields) => {
+                                    EnumVariantShape::Struct(
+                                        fields.iter().map(|f| f.name.name.clone()).collect(),
+                                    )
+                                }
+                            };
+                            (variant.name.name.clone(), shape)
+                        })
+                        .collect();
+                    types.enums.insert(decl.name.name.clone(), variants);
+                }
+                _ => {}
+            }
+        }
+        types
+    }
+
+    fn enum_variant(&self, path: &[Ident]) -> Option<(String, EnumVariantShape)> {
+        let [enum_name, variant_name] = path else {
+            return None;
+        };
+        let variants = self.enums.get(&enum_name.name)?;
+        let shape = variants.get(&variant_name.name)?.clone();
+        Some((enum_name.name.clone(), shape))
+    }
+}
+
 /// Compiles an individual function declaration into a `CompiledFunction`.
 #[derive(Debug)]
 pub struct FunctionCompiler {
@@ -52,6 +118,7 @@ pub struct FunctionCompiler {
     locals: Vec<Local>,
     scope_depth: usize,
     loop_stack: Vec<LoopContext>,
+    types: Rc<ProgramTypes>,
 }
 
 impl FunctionCompiler {
@@ -65,6 +132,7 @@ impl FunctionCompiler {
             locals: Vec::with_capacity(32),
             scope_depth: 0,
             loop_stack: Vec::new(),
+            types: Rc::new(ProgramTypes::default()),
         };
 
         // Stack slot 0 is reserved for the function / callee
@@ -96,6 +164,89 @@ impl FunctionCompiler {
         let idx = self.add_constant(value)?;
         self.emit_op(OpCode::Constant(idx), line);
         Ok(())
+    }
+
+    /// Emits a string constant (used for struct field names and enum tags).
+    fn emit_push_string(&mut self, value: &str, line: usize) -> Result<(), CompileError> {
+        let idx = self.add_constant(Value::from(value.to_string()))?;
+        self.emit_op(OpCode::Constant(idx), line);
+        Ok(())
+    }
+
+    /// Emits a `MakeStruct` instruction for a named struct/enum value.
+    fn emit_make_struct(
+        &mut self,
+        name: &str,
+        field_count: usize,
+        line: usize,
+    ) -> Result<(), CompileError> {
+        let name_idx = self.add_constant(Value::from(name.to_string()))?;
+        self.emit_op(
+            OpCode::MakeStruct {
+                name_idx,
+                field_count,
+            },
+            line,
+        );
+        Ok(())
+    }
+
+    /// Emits the constant loading sequence for a match literal.
+    fn emit_literal(&mut self, lit: &Literal, line: usize) -> Result<(), CompileError> {
+        match lit {
+            Literal::Int(i) => self.emit_constant(Value::Int(*i), line),
+            Literal::Float(f) => self.emit_constant(Value::Float(*f), line),
+            Literal::String(s) | Literal::RawString(s) => {
+                self.emit_constant(Value::from(s.clone()), line)
+            }
+            Literal::Bool(b) => self.emit_constant(Value::Bool(*b), line),
+            Literal::Char(c) => self.emit_constant(Value::from(c.to_string()), line),
+            Literal::Nil => {
+                self.emit_op(OpCode::Nil, line);
+                Ok(())
+            }
+        }
+    }
+
+    /// Emits a check that the value in `val_slot` carries `variant` and
+    /// returns the index of a `JumpIfFalse` that should target the next arm.
+    fn emit_variant_check(
+        &mut self,
+        val_slot: usize,
+        variant: &str,
+        line: usize,
+    ) -> Result<usize, CompileError> {
+        self.emit_op(OpCode::GetLocal(val_slot), line);
+        let tag_idx = self.add_constant(Value::from("__variant".to_string()))?;
+        self.emit_op(OpCode::GetField(tag_idx), line);
+        self.emit_push_string(variant, line)?;
+        self.emit_op(OpCode::Equal, line);
+        let jump = self.chunk.code.len();
+        self.emit_op(OpCode::JumpIfFalse(0), line);
+        Ok(jump)
+    }
+
+    /// Binds a payload field of an enum value to a simple sub-pattern.
+    fn bind_match_payload(
+        &mut self,
+        val_slot: usize,
+        field: &str,
+        pattern: &Pattern,
+        line: usize,
+    ) -> Result<(), CompileError> {
+        match &pattern.kind {
+            PatternKind::Wildcard => Ok(()),
+            PatternKind::Variable(ident) => {
+                self.add_local(ident.name.clone(), false)?;
+                self.emit_op(OpCode::GetLocal(val_slot), line);
+                let field_idx = self.add_constant(Value::from(field.to_string()))?;
+                self.emit_op(OpCode::GetField(field_idx), line);
+                Ok(())
+            }
+            _ => Err(CompileError::UnsupportedSyntax(
+                "nested patterns inside enum variants are not yet supported".into(),
+            )),
+        }
     }
 
     /// Enters a new block scope.
@@ -225,6 +376,13 @@ impl FunctionCompiler {
                 }
             }
             ExprKind::Path(idents) => {
+                if let Some((enum_name, EnumVariantShape::Unit)) = self.types.enum_variant(idents) {
+                    self.emit_push_string("__variant", line)?;
+                    self.emit_push_string(&idents[1].name, line)?;
+                    self.emit_make_struct(&enum_name, 1, line)?;
+                    return Ok(());
+                }
+
                 let full_name = idents
                     .iter()
                     .map(|id| id.name.as_str())
@@ -426,6 +584,67 @@ impl FunctionCompiler {
                     }
                 }
 
+                // Method call: resolve `Type::method` dynamically at runtime.
+                if let ExprKind::MemberAccess { object, member } = &callee.kind {
+                    self.compile_expr(object)?;
+                    for arg in args {
+                        self.compile_expr(arg)?;
+                    }
+                    let name_idx = self.add_constant(Value::from(member.name.clone()))?;
+                    self.emit_op(
+                        OpCode::InvokeMethod {
+                            name_idx,
+                            arity: args.len(),
+                        },
+                        line,
+                    );
+                    return Ok(());
+                }
+
+                // Tuple / unit enum variant construction: `Enum::Variant(args)`.
+                if let ExprKind::Path(path) = &callee.kind {
+                    if let Some((enum_name, shape)) = self.types.enum_variant(path) {
+                        match shape {
+                            EnumVariantShape::Tuple(expected) => {
+                                if expected != args.len() {
+                                    return Err(CompileError::UnsupportedSyntax(format!(
+                                        "enum variant '{}::{}' expects {expected} arguments, found {}",
+                                        path[0].name,
+                                        path[1].name,
+                                        args.len()
+                                    )));
+                                }
+                                self.emit_push_string("__variant", line)?;
+                                self.emit_push_string(&path[1].name, line)?;
+                                for (index, arg) in args.iter().enumerate() {
+                                    self.emit_push_string(&index.to_string(), line)?;
+                                    self.compile_expr(arg)?;
+                                }
+                                self.emit_make_struct(&enum_name, args.len() + 1, line)?;
+                                return Ok(());
+                            }
+                            EnumVariantShape::Unit => {
+                                if !args.is_empty() {
+                                    return Err(CompileError::UnsupportedSyntax(format!(
+                                        "unit enum variant '{}::{}' takes no arguments",
+                                        path[0].name, path[1].name
+                                    )));
+                                }
+                                self.emit_push_string("__variant", line)?;
+                                self.emit_push_string(&path[1].name, line)?;
+                                self.emit_make_struct(&enum_name, 1, line)?;
+                                return Ok(());
+                            }
+                            EnumVariantShape::Struct(_) => {
+                                return Err(CompileError::UnsupportedSyntax(format!(
+                                    "struct enum variant '{}::{}' must be built with '{{ }}'",
+                                    path[0].name, path[1].name
+                                )));
+                            }
+                        }
+                    }
+                }
+
                 self.compile_expr(callee)?;
                 for arg in args {
                     self.compile_expr(arg)?;
@@ -614,6 +833,81 @@ impl FunctionCompiler {
                 }
                 self.emit_op(OpCode::MakeArray(elements.len()), line);
             }
+            ExprKind::StructLiteral { path, fields } => {
+                if path.len() >= 2 {
+                    let Some((enum_name, EnumVariantShape::Struct(field_names))) =
+                        self.types.enum_variant(path)
+                    else {
+                        return Err(CompileError::UnsupportedSyntax(format!(
+                            "unknown struct enum variant '{}'",
+                            path.iter()
+                                .map(|id| id.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("::")
+                        )));
+                    };
+                    if fields.len() != field_names.len() {
+                        return Err(CompileError::UnsupportedSyntax(format!(
+                            "enum variant '{}::{}' requires {} fields, found {}",
+                            path[0].name,
+                            path[1].name,
+                            field_names.len(),
+                            fields.len()
+                        )));
+                    }
+                    for (name, _) in fields {
+                        if !field_names.iter().any(|field| field == &name.name) {
+                            return Err(CompileError::UnsupportedSyntax(format!(
+                                "enum variant '{}::{}' has no field '{}'",
+                                path[0].name, path[1].name, name.name
+                            )));
+                        }
+                    }
+
+                    self.emit_push_string("__variant", line)?;
+                    self.emit_push_string(&path[1].name, line)?;
+                    for (name, value) in fields {
+                        self.emit_push_string(&name.name, line)?;
+                        self.compile_expr(value)?;
+                    }
+                    self.emit_make_struct(&enum_name, fields.len() + 1, line)?;
+                } else if path.len() == 1 {
+                    let declared = self
+                        .types
+                        .structs
+                        .get(&path[0].name)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !declared.is_empty() {
+                        if fields.len() != declared.len() {
+                            return Err(CompileError::UnsupportedSyntax(format!(
+                                "struct '{}' requires {} fields, found {}",
+                                path[0].name,
+                                declared.len(),
+                                fields.len()
+                            )));
+                        }
+                        for (name, _) in fields {
+                            if !declared.iter().any(|field| field == &name.name) {
+                                return Err(CompileError::UnsupportedSyntax(format!(
+                                    "struct '{}' has no field '{}'",
+                                    path[0].name, name.name
+                                )));
+                            }
+                        }
+                    }
+
+                    for (name, value) in fields {
+                        self.emit_push_string(&name.name, line)?;
+                        self.compile_expr(value)?;
+                    }
+                    self.emit_make_struct(&path[0].name, fields.len(), line)?;
+                } else {
+                    return Err(CompileError::UnsupportedSyntax(
+                        "empty struct literal type path".into(),
+                    ));
+                }
+            }
             ExprKind::Index { target, index } => {
                 self.compile_expr(target)?;
                 self.compile_expr(index)?;
@@ -628,73 +922,137 @@ impl FunctionCompiler {
                 self.compile_expr(value)?;
                 self.begin_scope();
                 let val_slot = self.add_local("__match_val", false)?;
+                let base_locals = self.locals.len();
 
                 let mut end_jumps = Vec::new();
 
                 for arm in arms {
+                    let arm_locals = self.locals.len();
+                    let mut fail_jumps = Vec::new();
+                    let irrefutable = matches!(
+                        arm.pattern.kind,
+                        PatternKind::Wildcard | PatternKind::Variable(_)
+                    );
+
                     match &arm.pattern.kind {
+                        PatternKind::Wildcard => {}
                         PatternKind::Literal(lit) => {
                             self.emit_op(OpCode::GetLocal(val_slot), line);
-                            match lit {
-                                Literal::Int(i) => self.emit_constant(Value::Int(*i), line)?,
-                                Literal::Float(f) => self.emit_constant(Value::Float(*f), line)?,
-                                Literal::String(s) | Literal::RawString(s) => {
-                                    self.emit_constant(Value::from(s.clone()), line)?;
-                                }
-                                Literal::Bool(b) => self.emit_constant(Value::Bool(*b), line)?,
-                                Literal::Char(c) => {
-                                    self.emit_constant(Value::from(c.to_string()), line)?;
-                                }
-                                Literal::Nil => self.emit_op(OpCode::Nil, line),
-                            }
+                            self.emit_literal(lit, line)?;
                             self.emit_op(OpCode::Equal, line);
-
-                            let next_arm_jump = self.chunk.code.len();
+                            let jump = self.chunk.code.len();
                             self.emit_op(OpCode::JumpIfFalse(0), line);
-
-                            self.compile_expr(&arm.body)?;
-                            let end_jump = self.chunk.code.len();
-                            self.emit_op(OpCode::Jump(0), line);
-                            end_jumps.push(end_jump);
-
-                            let next_target = self.chunk.code.len();
-                            self.chunk.code[next_arm_jump] = OpCode::JumpIfFalse(next_target);
-                        }
-                        PatternKind::Wildcard => {
-                            self.compile_expr(&arm.body)?;
-                            let end_jump = self.chunk.code.len();
-                            self.emit_op(OpCode::Jump(0), line);
-                            end_jumps.push(end_jump);
-                            break;
+                            fail_jumps.push(jump);
                         }
                         PatternKind::Variable(ident) => {
+                            self.add_local(ident.name.clone(), false)?;
                             self.emit_op(OpCode::GetLocal(val_slot), line);
-                            let arm_slot = self.add_local(ident.name.clone(), false)?;
-                            self.emit_op(OpCode::SetLocal(arm_slot), line);
-
-                            self.compile_expr(&arm.body)?;
-                            let end_jump = self.chunk.code.len();
-                            self.emit_op(OpCode::Jump(0), line);
-                            end_jumps.push(end_jump);
-                            break;
                         }
-                        _ => {
+                        PatternKind::Path(path) => {
+                            let variant = self.types.enum_variant(path).map(|(_, shape)| shape);
+                            if variant != Some(EnumVariantShape::Unit) {
+                                return Err(CompileError::UnsupportedSyntax(format!(
+                                    "'{}' is not a unit enum variant",
+                                    path.iter()
+                                        .map(|id| id.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("::")
+                                )));
+                            }
+                            let jump = self.emit_variant_check(val_slot, &path[1].name, line)?;
+                            fail_jumps.push(jump);
+                        }
+                        PatternKind::EnumTuple { path, patterns } => {
+                            let variant = self.types.enum_variant(path).map(|(_, shape)| shape);
+                            match variant {
+                                Some(EnumVariantShape::Tuple(expected))
+                                    if expected == patterns.len() => {}
+                                Some(EnumVariantShape::Tuple(expected)) => {
+                                    return Err(CompileError::UnsupportedSyntax(format!(
+                                        "enum variant '{}::{}' expects {expected} fields, found {}",
+                                        path[0].name,
+                                        path[1].name,
+                                        patterns.len()
+                                    )));
+                                }
+                                _ => {
+                                    return Err(CompileError::UnsupportedSyntax(format!(
+                                        "'{}::{}' is not a tuple enum variant",
+                                        path[0].name, path[1].name
+                                    )));
+                                }
+                            }
+                            let jump = self.emit_variant_check(val_slot, &path[1].name, line)?;
+                            fail_jumps.push(jump);
+                            for (index, pattern) in patterns.iter().enumerate() {
+                                self.bind_match_payload(
+                                    val_slot,
+                                    &index.to_string(),
+                                    pattern,
+                                    line,
+                                )?;
+                            }
+                        }
+                        PatternKind::EnumStruct { path, fields } => {
+                            let variant = self.types.enum_variant(path).map(|(_, shape)| shape);
+                            let Some(EnumVariantShape::Struct(field_names)) = variant else {
+                                return Err(CompileError::UnsupportedSyntax(format!(
+                                    "'{}::{}' is not a struct enum variant",
+                                    path[0].name, path[1].name
+                                )));
+                            };
+                            let jump = self.emit_variant_check(val_slot, &path[1].name, line)?;
+                            fail_jumps.push(jump);
+                            for (field_name, pattern) in fields {
+                                if !field_names.iter().any(|name| name == &field_name.name) {
+                                    return Err(CompileError::UnsupportedSyntax(format!(
+                                        "enum variant '{}::{}' has no field '{}'",
+                                        path[0].name, path[1].name, field_name.name
+                                    )));
+                                }
+                                self.bind_match_payload(val_slot, &field_name.name, pattern, line)?;
+                            }
+                        }
+                        PatternKind::Tuple(_) | PatternKind::Or(_) => {
                             return Err(CompileError::UnsupportedSyntax(
-                                "Complex patterns in match arms not yet supported".into(),
+                                "tuple and or-patterns are not yet supported in match arms".into(),
                             ));
                         }
                     }
+
+                    self.compile_expr(&arm.body)?;
+
+                    let binding_count = self.locals.len() - arm_locals;
+                    for _ in 0..binding_count {
+                        self.emit_op(OpCode::Swap, line);
+                        self.emit_op(OpCode::Pop, line);
+                    }
+                    let end_jump = self.chunk.code.len();
+                    self.emit_op(OpCode::Jump(0), line);
+                    end_jumps.push(end_jump);
+
+                    let next_target = self.chunk.code.len();
+                    for jump in fail_jumps {
+                        self.chunk.code[jump] = OpCode::JumpIfFalse(next_target);
+                    }
+                    self.locals.truncate(arm_locals);
+
+                    if irrefutable {
+                        break;
+                    }
                 }
 
+                // No arm matched: yield nil.
+                self.emit_op(OpCode::Nil, line);
                 let end_target = self.chunk.code.len();
-                for j in end_jumps {
-                    self.chunk.code[j] = OpCode::Jump(end_target);
+                for jump in end_jumps {
+                    self.chunk.code[jump] = OpCode::Jump(end_target);
                 }
 
-                // Discard __match_val while keeping the matched arm result
+                // Stack is [.., __match_val, result]; drop the matched value.
                 self.emit_op(OpCode::Swap, line);
                 self.emit_op(OpCode::Pop, line);
-                self.locals.pop();
+                self.locals.truncate(base_locals - 1);
                 self.scope_depth -= 1;
             }
             ExprKind::Sizeof(ty) => {
@@ -793,20 +1151,42 @@ impl BytecodeCompiler {
         program: &Program,
         repl_mode: bool,
     ) -> Result<Rc<CompiledFunction>, CompileError> {
+        let types = Rc::new(ProgramTypes::collect(program));
         let mut script_compiler = FunctionCompiler::new("<script>", 0, false);
+        script_compiler.types = Rc::clone(&types);
         let line = 1;
 
-        // Pass 1: Compile all function declarations and expose them as globals
+        // Pass 1: Compile all free functions and impl methods, then expose
+        // them as globals. Methods are registered as `Type::method`.
         for item in &program.items {
-            if let ItemKind::Function(func_decl) = &item.kind {
-                let compiled_fn = Self::compile_function(func_decl)?;
-                let f_const =
-                    script_compiler.add_constant(Value::Function(Rc::new(compiled_fn)))?;
-                let name_const =
-                    script_compiler.add_constant(Value::from(func_decl.name.name.clone()))?;
+            match &item.kind {
+                ItemKind::Function(func_decl) => {
+                    let compiled_fn = Self::compile_function(func_decl, &types)?;
+                    let f_const =
+                        script_compiler.add_constant(Value::Function(Rc::new(compiled_fn)))?;
+                    let name_const =
+                        script_compiler.add_constant(Value::from(func_decl.name.name.clone()))?;
 
-                script_compiler.emit_op(OpCode::Constant(f_const), line);
-                script_compiler.emit_op(OpCode::DefineGlobal(name_const), line);
+                    script_compiler.emit_op(OpCode::Constant(f_const), line);
+                    script_compiler.emit_op(OpCode::DefineGlobal(name_const), line);
+                }
+                ItemKind::Impl(impl_decl) => {
+                    let type_name = type_name_of(&impl_decl.target_type).ok_or_else(|| {
+                        CompileError::UnsupportedSyntax(
+                            "impl blocks require a named target type".into(),
+                        )
+                    })?;
+                    for method in &impl_decl.methods {
+                        let compiled = Self::compile_method(method, &type_name, &types)?;
+                        let f_const =
+                            script_compiler.add_constant(Value::Function(Rc::new(compiled)))?;
+                        let method_name = format!("{type_name}::{}", method.name.name);
+                        let name_const = script_compiler.add_constant(Value::from(method_name))?;
+                        script_compiler.emit_op(OpCode::Constant(f_const), line);
+                        script_compiler.emit_op(OpCode::DefineGlobal(name_const), line);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -858,9 +1238,13 @@ impl BytecodeCompiler {
     }
 
     /// Compiles a function declaration into a `CompiledFunction`.
-    fn compile_function(decl: &FunctionDecl) -> Result<CompiledFunction, CompileError> {
+    fn compile_function(
+        decl: &FunctionDecl,
+        types: &Rc<ProgramTypes>,
+    ) -> Result<CompiledFunction, CompileError> {
         let mut compiler =
             FunctionCompiler::new(decl.name.name.clone(), decl.params.len(), decl.is_unsafe);
+        compiler.types = Rc::clone(types);
 
         // Parameters populate slots 1..=arity
         for param in &decl.params {
@@ -870,6 +1254,37 @@ impl BytecodeCompiler {
         compiler.compile_block(&decl.body)?;
 
         Ok(compiler.finish())
+    }
+
+    /// Compiles an `impl` method under the name `Type::method`.
+    fn compile_method(
+        decl: &FunctionDecl,
+        type_name: &str,
+        types: &Rc<ProgramTypes>,
+    ) -> Result<CompiledFunction, CompileError> {
+        let mut compiler = FunctionCompiler::new(
+            format!("{type_name}::{}", decl.name.name),
+            decl.params.len(),
+            decl.is_unsafe,
+        );
+        compiler.types = Rc::clone(types);
+
+        for param in &decl.params {
+            compiler.add_local(param.name.name.clone(), false)?;
+        }
+
+        compiler.compile_block(&decl.body)?;
+
+        Ok(compiler.finish())
+    }
+}
+
+/// Extracts the nominal type name from an impl target type.
+fn type_name_of(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Named(ident) => Some(ident.name.clone()),
+        TypeExprKind::Generic { name, .. } => Some(name.name.clone()),
+        _ => None,
     }
 }
 

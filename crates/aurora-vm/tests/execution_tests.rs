@@ -245,3 +245,83 @@ fn test_end_to_end_match_statement() {
     let (res, _) = run_aurora_source(src);
     assert_eq!(res.unwrap(), Value::Int(200));
 }
+
+#[test]
+fn test_end_to_end_struct_literals_and_methods() {
+    let src = r"
+    struct Point {
+        x: i64,
+        y: i64,
+    }
+
+    impl Point {
+        fn sum(self) -> i64 {
+            return self.x + self.y;
+        }
+
+        fn scaled(self, factor: i64) -> i64 {
+            return self.x * factor;
+        }
+    }
+
+    fn main() -> i64 {
+        let p = Point { x: 3, y: 4 };
+        assert_eq(p.x, 3);
+        assert_eq(p.sum(), 7);
+        assert_eq(p.scaled(10), 30);
+        return p.sum() + p.scaled(2);
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Int(13));
+}
+
+#[test]
+fn test_end_to_end_enum_construction_and_destructuring() {
+    let src = r"
+    enum Shape {
+        Empty,
+        Circle(f64),
+        Rect { width: i64, height: i64 },
+    }
+
+    fn area(shape: Shape) -> f64 {
+        return match shape {
+            Shape::Empty => 0.0,
+            Shape::Circle(radius) => radius * radius * 3.0,
+            Shape::Rect { width, height } => (width * height) as f64,
+        };
+    }
+
+    fn main() -> f64 {
+        let empty = Shape::Empty;
+        let circle = Shape::Circle(2.0);
+        let rect = Shape::Rect { width: 3, height: 5 };
+        assert_eq(area(empty), 0.0);
+        assert_eq(area(circle), 12.0);
+        return area(rect);
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Float(15.0));
+}
+
+#[test]
+fn test_end_to_end_struct_field_assignment() {
+    let src = r"
+    struct Counter {
+        value: i64,
+    }
+
+    fn main() -> i64 {
+        let mut counter = Counter { value: 1 };
+        counter.value = counter.value + 41;
+        return counter.value;
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Int(42));
+}

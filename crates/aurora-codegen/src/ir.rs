@@ -539,7 +539,7 @@ impl<'a> Emitter<'a> {
                 next.pop(ip)?;
                 successors = vec![ip + 1, *target];
             }
-            OpCode::Call(arity) => {
+            OpCode::Call(arity) | OpCode::InvokeMethod { arity, .. } => {
                 if next.depth() < arity + 1 {
                     return Err(CodegenError::StackUnderflow(ip));
                 }
@@ -665,6 +665,11 @@ impl<'a> Emitter<'a> {
             OpCode::JumpIfTrue(target) => self.emit_conditional(ip, target, true),
             OpCode::JumpIfNotNil(target) => self.emit_jump_if_not_nil(ip, target),
             OpCode::Call(arity) => self.emit_call(ip, arity, state)?,
+            OpCode::InvokeMethod { .. } => {
+                return Err(CodegenError::Unsupported(
+                    "method calls are not yet supported by the native backend".to_string(),
+                ))
+            }
             OpCode::Return => {
                 if self.depth > 0 {
                     let value = Self::st(self.depth - 1);

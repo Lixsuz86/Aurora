@@ -662,6 +662,44 @@ impl Vm {
                         other => return Err(VmError::NotCallable(other.type_name().to_string())),
                     }
                 }
+                OpCode::InvokeMethod { name_idx, arity } => {
+                    let method_name = {
+                        let chunk = &self.frames.last().unwrap().function.chunk;
+                        Self::get_constant_string(chunk, name_idx)?
+                    };
+                    let object_idx = self
+                        .stack
+                        .len()
+                        .checked_sub(arity + 1)
+                        .ok_or(VmError::StackUnderflow)?;
+                    let type_name = match &self.stack[object_idx] {
+                        Value::Struct(instance) => instance.borrow().name.clone(),
+                        other => other.type_name().to_string(),
+                    };
+                    let key = format!("{type_name}::{method_name}");
+                    let method = self.globals.get(&key).cloned().ok_or_else(|| {
+                        VmError::RuntimeError(format!(
+                            "No method '{method_name}' found for type '{type_name}'"
+                        ))
+                    })?;
+                    let Value::Function(func) = method else {
+                        return Err(VmError::RuntimeError(format!(
+                            "'{key}' is not a callable method"
+                        )));
+                    };
+                    if func.arity != arity + 1 {
+                        return Err(VmError::InvalidArity {
+                            expected: func.arity,
+                            found: arity + 1,
+                        });
+                    }
+                    if self.frames.len() >= self.max_frames {
+                        return Err(VmError::StackOverflow);
+                    }
+                    self.stack.insert(object_idx, Value::Function(func.clone()));
+                    let frame = CallFrame::new(func, object_idx);
+                    self.frames.push(frame);
+                }
                 OpCode::Return => {
                     let result = self.pop().unwrap_or(Value::Nil);
                     let finished = self.frames.pop().unwrap();
@@ -975,9 +1013,10 @@ fn parse_int_string(text: &str) -> Result<Value, VmError> {
 }
 
 fn parse_float_string(text: &str) -> Result<Value, VmError> {
-    text.trim().parse::<f64>().map(Value::Float).map_err(|_| {
-        VmError::RuntimeError(format!("cannot cast string '{text}' to float"))
-    })
+    text.trim()
+        .parse::<f64>()
+        .map(Value::Float)
+        .map_err(|_| VmError::RuntimeError(format!("cannot cast string '{text}' to float")))
 }
 
 fn cast_error(value: &Value, kind: CastKind) -> VmError {

@@ -301,6 +301,11 @@ fn write_opcode(w: &mut Vec<u8>, op: &OpCode) -> io::Result<()> {
             w.write_all(&[54])?;
             w.write_all(&[kind.to_u8()])?;
         }
+        OpCode::InvokeMethod { name_idx, arity } => {
+            w.write_all(&[55])?;
+            w.write_all(&(*name_idx as u32).to_le_bytes())?;
+            w.write_all(&(*arity as u32).to_le_bytes())?;
+        }
         OpCode::Print(arity) => {
             w.write_all(&[49])?;
             w.write_all(&(*arity as u32).to_le_bytes())?;
@@ -385,6 +390,11 @@ fn read_opcode(r: &mut &[u8]) -> io::Result<OpCode> {
                 io::Error::new(io::ErrorKind::InvalidData, "Unknown CastKind tag")
             })?;
             Ok(OpCode::Cast(kind))
+        }
+        55 => {
+            let name_idx = read_u32(r)? as usize;
+            let arity = read_u32(r)? as usize;
+            Ok(OpCode::InvokeMethod { name_idx, arity })
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,

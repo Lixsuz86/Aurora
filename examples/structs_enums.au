@@ -1,0 +1,40 @@
+// Struct literals, enum variants, pattern matching, and impl methods.
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Point {
+    fn sum(self) -> i64 {
+        return self.x + self.y;
+    }
+
+    fn scaled(self, factor: i64) -> i64 {
+        return self.x * factor;
+    }
+}
+
+enum Shape {
+    Empty,
+    Circle(f64),
+    Rect { width: i64, height: i64 },
+}
+
+fn area(shape: Shape) -> f64 {
+    return match shape {
+        Shape::Empty => 0.0,
+        Shape::Circle(radius) => radius * radius * 3.0,
+        Shape::Rect { width, height } => (width * height) as f64,
+    };
+}
+
+fn main() {
+    let point = Point { x: 3, y: 4 };
+    println("point.sum() =", point.sum());
+    println("point.scaled(10) =", point.scaled(10));
+
+    println("empty area =", area(Shape::Empty));
+    println("circle area =", area(Shape::Circle(2.0)));
+    println("rect area =", area(Shape::Rect { width: 3, height: 5 }));
+}

@@ -125,6 +125,12 @@ pub enum OpCode {
 
     // Function Calls
     Call(usize),
+    /// Dynamic method call: receiver and arguments are on the stack; the
+    /// runtime resolves `Type::method` from the receiver's runtime type.
+    InvokeMethod {
+        name_idx: usize,
+        arity: usize,
+    },
     Return,
 
     // Data Structures
@@ -293,6 +299,13 @@ impl Chunk {
             }
             OpCode::Call(arity) => {
                 let _ = write!(s, "{:<16} arity={arity}", "CALL");
+            }
+            OpCode::InvokeMethod { name_idx, arity } => {
+                let name = self
+                    .constants
+                    .get(*name_idx)
+                    .map_or_else(|| "<missing>".into(), |v| format!("{v}"));
+                let _ = write!(s, "{:<16} {name} args={arity}", "INVOKE_METHOD");
             }
             OpCode::Return => s.push_str("RETURN"),
             OpCode::MakeArray(count) => {

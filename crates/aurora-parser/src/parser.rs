@@ -73,6 +73,12 @@ pub struct Parser {
     tokens: Vec<Token>,
     position: usize,
     errors: Vec<ParseError>,
+    /// Set while parsing `impl` methods so a bare `self` parameter can use the
+    /// implementation target as its type.
+    impl_target: Option<TypeExpr>,
+    /// Disabled while parsing a control-flow condition, where a following `{`
+    /// starts a block rather than a struct literal.
+    allow_struct_literal: bool,
 }
 
 impl Parser {
@@ -81,6 +87,8 @@ impl Parser {
             tokens,
             position: 0,
             errors: Vec::new(),
+            impl_target: None,
+            allow_struct_literal: true,
         }
     }
 
@@ -225,6 +233,36 @@ impl Parser {
         self.consume(&TokenKind::OpenParen, "expected '(' after function name")?;
         let mut params = Vec::new();
         while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
+            // `self` / `mut self` shorthand inside an `impl` block.
+            if self.check(&TokenKind::SelfValue)
+                || (self.check(&TokenKind::Mut)
+                    && matches!(self.peek_ahead(1).kind, TokenKind::SelfValue))
+            {
+                let _ = self.match_token(&TokenKind::Mut);
+                let self_tok = self.consume(&TokenKind::SelfValue, "expected 'self'")?;
+                let type_annotation = if self.match_token(&TokenKind::Colon) {
+                    self.parse_type_expr()?
+                } else {
+                    self.impl_target.clone().unwrap_or_else(|| {
+                        TypeExpr::new(
+                            TypeExprKind::Named(Ident::new("Self", self_tok.span)),
+                            self_tok.span,
+                        )
+                    })
+                };
+                let span = self_tok.span.merge(type_annotation.span);
+                params.push(Param {
+                    name: Ident::new("self".to_string(), self_tok.span),
+                    type_annotation,
+                    span,
+                });
+
+                if !self.match_token(&TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
+
             let param_name = self.parse_ident()?;
             self.consume(&TokenKind::Colon, "expected ':' after parameter name")?;
             let param_type = self.parse_type_expr()?;
@@ -396,12 +434,14 @@ impl Parser {
 
         self.consume(&TokenKind::OpenBrace, "expected '{' after impl header")?;
         let mut methods = Vec::new();
+        let previous_target = self.impl_target.replace(target_type.clone());
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
             let m_pub = self.match_token(&TokenKind::Pub);
             let m_unsafe = self.match_token(&TokenKind::Unsafe);
             let m_async = self.match_token(&TokenKind::Async);
             methods.push(self.parse_function_decl(m_pub, m_unsafe, m_async)?);
         }
+        self.impl_target = previous_target;
         self.consume(&TokenKind::CloseBrace, "expected '}' closing impl body")?;
 
         Ok(ImplDecl {
@@ -753,6 +793,26 @@ impl Parser {
         Ok(left)
     }
 
+    /// Parses an expression where a following `{` begins a block (conditions of
+    /// `if`/`while`/`for` and the value of `match`). Struct literals remain
+    /// available inside parentheses, calls, and indexing.
+    fn parse_condition_expression(&mut self) -> Result<Expr, ParseError> {
+        let saved = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let result = self.parse_expression(Precedence::Lowest);
+        self.allow_struct_literal = saved;
+        result
+    }
+
+    /// Parses a nested expression where struct literals are always allowed.
+    fn parse_nested_expression(&mut self, precedence: Precedence) -> Result<Expr, ParseError> {
+        let saved = self.allow_struct_literal;
+        self.allow_struct_literal = true;
+        let result = self.parse_expression(precedence);
+        self.allow_struct_literal = saved;
+        result
+    }
+
     /// Prefix Pratt parsing: handles literals, variables, prefix unary, groupings, blocks, ifs, matches, loops.
     fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
         let token = self.advance();
@@ -778,17 +838,31 @@ impl Parser {
             TokenKind::Ident(name) => {
                 let id = Ident::new(name, token.span);
                 // Check if it's a path: ident::ident
-                if self.check(&TokenKind::DoubleColon) {
+                let (path, path_span) = if self.check(&TokenKind::DoubleColon) {
                     let mut path = vec![id];
                     while self.match_token(&TokenKind::DoubleColon) {
                         path.push(self.parse_ident()?);
                     }
-                    let end_span = path.last().unwrap().span;
-                    Ok(Expr::new(ExprKind::Path(path), token.span.merge(end_span)))
+                    let end_span = path.last().map_or(token.span, |id| id.span);
+                    (path, token.span.merge(end_span))
                 } else {
-                    Ok(Expr::new(ExprKind::Variable(id), token.span))
+                    (vec![id], token.span)
+                };
+
+                if self.allow_struct_literal && self.check(&TokenKind::OpenBrace) {
+                    return self.parse_struct_literal(path, path_span);
+                }
+
+                match path.as_slice() {
+                    [id] => Ok(Expr::new(ExprKind::Variable(id.clone()), path_span)),
+                    _ => Ok(Expr::new(ExprKind::Path(path), path_span)),
                 }
             }
+
+            TokenKind::SelfValue => Ok(Expr::new(
+                ExprKind::Variable(Ident::new("self".to_string(), token.span)),
+                token.span,
+            )),
 
             // Grouping or Tuple or Lambda
             TokenKind::OpenParen => {
@@ -798,12 +872,12 @@ impl Parser {
                         token.span.merge(self.previous().span),
                     ))
                 } else {
-                    let first = self.parse_expression(Precedence::Lowest)?;
+                    let first = self.parse_nested_expression(Precedence::Lowest)?;
                     if self.match_token(&TokenKind::Comma) {
                         // Tuple literal: (x, y, ...)
                         let mut elems = vec![first];
                         while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
-                            elems.push(self.parse_expression(Precedence::Lowest)?);
+                            elems.push(self.parse_nested_expression(Precedence::Lowest)?);
                             if !self.match_token(&TokenKind::Comma) {
                                 break;
                             }
@@ -825,7 +899,7 @@ impl Parser {
             TokenKind::OpenBracket => {
                 let mut elements = Vec::new();
                 while !self.check(&TokenKind::CloseBracket) && !self.is_at_end() {
-                    elements.push(self.parse_expression(Precedence::Lowest)?);
+                    elements.push(self.parse_nested_expression(Precedence::Lowest)?);
                     if !self.match_token(&TokenKind::Comma) {
                         break;
                     }
@@ -1026,7 +1100,7 @@ impl Parser {
             TokenKind::OpenParen => {
                 let mut args = Vec::new();
                 while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
-                    args.push(self.parse_expression(Precedence::Lowest)?);
+                    args.push(self.parse_nested_expression(Precedence::Lowest)?);
                     if !self.match_token(&TokenKind::Comma) {
                         break;
                     }
@@ -1044,7 +1118,7 @@ impl Parser {
 
             // Array index: expr[idx]
             TokenKind::OpenBracket => {
-                let index = self.parse_expression(Precedence::Lowest)?;
+                let index = self.parse_nested_expression(Precedence::Lowest)?;
                 let close = self.consume(&TokenKind::CloseBracket, "expected ']' closing index")?;
                 let span = left.span.merge(close.span);
                 Ok(Expr::new(
@@ -1215,7 +1289,7 @@ impl Parser {
     }
 
     fn parse_if_expr(&mut self, start_span: Span) -> Result<Expr, ParseError> {
-        let condition = self.parse_expression(Precedence::Lowest)?;
+        let condition = self.parse_condition_expression()?;
         let then_branch = self.parse_block()?;
 
         let else_branch = if self.match_token(&TokenKind::Else) {
@@ -1245,7 +1319,7 @@ impl Parser {
     }
 
     fn parse_match_expr(&mut self, start_span: Span) -> Result<Expr, ParseError> {
-        let value = self.parse_expression(Precedence::Lowest)?;
+        let value = self.parse_condition_expression()?;
         self.consume(&TokenKind::OpenBrace, "expected '{' after match target")?;
 
         let mut arms = Vec::new();
@@ -1292,6 +1366,46 @@ impl Parser {
         ))
     }
 
+    fn parse_struct_literal(
+        &mut self,
+        path: Vec<Ident>,
+        start_span: Span,
+    ) -> Result<Expr, ParseError> {
+        let saved = self.allow_struct_literal;
+        self.allow_struct_literal = true;
+        let parsed = self.parse_struct_literal_body();
+        self.allow_struct_literal = saved;
+
+        let (fields, close) = parsed?;
+        Ok(Expr::new(
+            ExprKind::StructLiteral { path, fields },
+            start_span.merge(close.span),
+        ))
+    }
+
+    fn parse_struct_literal_body(&mut self) -> Result<(Vec<(Ident, Expr)>, Token), ParseError> {
+        self.consume(&TokenKind::OpenBrace, "expected '{' in struct literal")?;
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
+            let field_name = self.parse_ident()?;
+            let value = if self.match_token(&TokenKind::Colon) {
+                self.parse_expression(Precedence::Lowest)?
+            } else {
+                Expr::new(ExprKind::Variable(field_name.clone()), field_name.span)
+            };
+            fields.push((field_name, value));
+
+            if !self.match_token(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let close = self.consume(
+            &TokenKind::CloseBrace,
+            "expected '}' closing struct literal",
+        )?;
+        Ok((fields, close))
+    }
+
     fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
         let tok = self.advance();
         match tok.kind {
@@ -1300,18 +1414,64 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 let id = Ident::new(name, tok.span);
-                if self.check(&TokenKind::DoubleColon) {
-                    let mut path = vec![id];
-                    while self.match_token(&TokenKind::DoubleColon) {
-                        path.push(self.parse_ident()?);
+                let mut path = vec![id];
+                while self.match_token(&TokenKind::DoubleColon) {
+                    path.push(self.parse_ident()?);
+                }
+                let end_span = path.last().map_or(tok.span, |id| id.span);
+
+                if self.match_token(&TokenKind::OpenParen) {
+                    // Tuple enum variant pattern: Enum::Variant(pat, ...).
+                    let mut patterns = Vec::new();
+                    while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
+                        patterns.push(self.parse_pattern()?);
+                        if !self.match_token(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                    let end_span = path.last().unwrap().span;
+                    let close = self.consume(
+                        &TokenKind::CloseParen,
+                        "expected ')' closing variant pattern",
+                    )?;
+                    return Ok(Pattern::new(
+                        PatternKind::EnumTuple { path, patterns },
+                        tok.span.merge(close.span),
+                    ));
+                }
+
+                if self.match_token(&TokenKind::OpenBrace) {
+                    // Struct enum variant pattern: Enum::Variant { field: pat }.
+                    let mut fields = Vec::new();
+                    while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
+                        let field_name = self.parse_ident()?;
+                        let pattern = if self.match_token(&TokenKind::Colon) {
+                            self.parse_pattern()?
+                        } else {
+                            Pattern::new(PatternKind::Variable(field_name.clone()), field_name.span)
+                        };
+                        fields.push((field_name, pattern));
+                        if !self.match_token(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let close = self.consume(
+                        &TokenKind::CloseBrace,
+                        "expected '}' closing variant pattern",
+                    )?;
+                    return Ok(Pattern::new(
+                        PatternKind::EnumStruct { path, fields },
+                        tok.span.merge(close.span),
+                    ));
+                }
+
+                if path.len() == 1 {
+                    let id = path.remove(0);
+                    Ok(Pattern::new(PatternKind::Variable(id), tok.span))
+                } else {
                     Ok(Pattern::new(
                         PatternKind::Path(path),
                         tok.span.merge(end_span),
                     ))
-                } else {
-                    Ok(Pattern::new(PatternKind::Variable(id), tok.span))
                 }
             }
             TokenKind::Int { value, .. } => Ok(Pattern::new(
@@ -1351,7 +1511,7 @@ impl Parser {
     }
 
     fn parse_while_expr(&mut self, start_span: Span) -> Result<Expr, ParseError> {
-        let condition = self.parse_expression(Precedence::Lowest)?;
+        let condition = self.parse_condition_expression()?;
         let body = self.parse_block()?;
         let span = start_span.merge(body.span);
         Ok(Expr::new(
@@ -1366,7 +1526,7 @@ impl Parser {
     fn parse_for_expr(&mut self, start_span: Span) -> Result<Expr, ParseError> {
         let var = self.parse_ident()?;
         self.consume(&TokenKind::In, "expected 'in' in for loop")?;
-        let iter = self.parse_expression(Precedence::Lowest)?;
+        let iter = self.parse_condition_expression()?;
         let body = self.parse_block()?;
         let span = start_span.merge(body.span);
         Ok(Expr::new(
