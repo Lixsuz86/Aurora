@@ -1,6 +1,6 @@
 //! Binary serialization and deserialization for compiled Aurora Bytecode (`.aub`).
 
-use crate::opcode::{Chunk, OpCode};
+use crate::opcode::{CastKind, Chunk, OpCode};
 use crate::value::{CompiledFunction, Value};
 use std::io::{self, Read, Write};
 
@@ -292,6 +292,15 @@ fn write_opcode(w: &mut Vec<u8>, op: &OpCode) -> io::Result<()> {
         OpCode::Load8 => w.write_all(&[47])?,
         OpCode::Store8 => w.write_all(&[48])?,
         OpCode::AddressOf => w.write_all(&[51])?,
+        OpCode::Pow => w.write_all(&[52])?,
+        OpCode::JumpIfNotNil(target) => {
+            w.write_all(&[53])?;
+            w.write_all(&(*target as u32).to_le_bytes())?;
+        }
+        OpCode::Cast(kind) => {
+            w.write_all(&[54])?;
+            w.write_all(&[kind.to_u8()])?;
+        }
         OpCode::Print(arity) => {
             w.write_all(&[49])?;
             w.write_all(&(*arity as u32).to_le_bytes())?;
@@ -367,6 +376,16 @@ fn read_opcode(r: &mut &[u8]) -> io::Result<OpCode> {
         49 => Ok(OpCode::Print(read_u32(r)? as usize)),
         50 => Ok(OpCode::Println(read_u32(r)? as usize)),
         51 => Ok(OpCode::AddressOf),
+        52 => Ok(OpCode::Pow),
+        53 => Ok(OpCode::JumpIfNotNil(read_u32(r)? as usize)),
+        54 => {
+            let mut kind = [0u8; 1];
+            r.read_exact(&mut kind)?;
+            let kind = CastKind::from_u8(kind[0]).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Unknown CastKind tag")
+            })?;
+            Ok(OpCode::Cast(kind))
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Unknown OpCode tag in bytecode stream",
@@ -389,6 +408,9 @@ mod tests {
         chunk.write_opcode(OpCode::AddressOf, 3);
         chunk.write_opcode(OpCode::Load8, 3);
         chunk.write_opcode(OpCode::Store8, 3);
+        chunk.write_opcode(OpCode::Pow, 3);
+        chunk.write_opcode(OpCode::JumpIfNotNil(9), 3);
+        chunk.write_opcode(OpCode::Cast(CastKind::Float), 3);
         chunk.write_opcode(OpCode::Println(1), 3);
         chunk.write_opcode(OpCode::Return, 2);
 

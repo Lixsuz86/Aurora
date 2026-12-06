@@ -3,7 +3,7 @@
 use crate::natives;
 use crate::CodegenError;
 use aurora_ast::ast::Program;
-use aurora_vm::opcode::OpCode;
+use aurora_vm::opcode::{CastKind, OpCode};
 use aurora_vm::value::{CompiledFunction, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write;
@@ -252,6 +252,7 @@ declare void @av_sub(ptr, ptr, ptr)
 declare void @av_mul(ptr, ptr, ptr)
 declare void @av_div(ptr, ptr, ptr)
 declare void @av_mod(ptr, ptr, ptr)
+declare void @av_pow(ptr, ptr, ptr)
 declare void @av_neg(ptr, ptr)
 declare void @av_bit_and(ptr, ptr, ptr)
 declare void @av_bit_or(ptr, ptr, ptr)
@@ -275,6 +276,12 @@ declare void @av_store_deref(ptr, ptr, ptr)
 declare void @av_load8(ptr, ptr)
 declare void @av_store8(ptr, ptr, ptr)
 declare ptr @av_address_of(ptr)
+declare i32 @av_is_nil(ptr)
+declare void @av_cast_int(ptr, ptr)
+declare void @av_cast_float(ptr, ptr)
+declare void @av_cast_bool(ptr, ptr)
+declare void @av_cast_string(ptr, ptr)
+declare void @av_cast_ptr(ptr, ptr)
 declare void @av_array_new(ptr, i64, ptr)
 declare void @av_get_index(ptr, ptr, ptr)
 declare void @av_set_index(ptr, ptr, ptr, ptr)
@@ -494,6 +501,7 @@ impl<'a> Emitter<'a> {
             | OpCode::Mul
             | OpCode::Div
             | OpCode::Mod
+            | OpCode::Pow
             | OpCode::BitAnd
             | OpCode::BitOr
             | OpCode::BitXor
@@ -517,14 +525,17 @@ impl<'a> Emitter<'a> {
             | OpCode::Alloc
             | OpCode::LoadDeref
             | OpCode::Load8
-            | OpCode::AddressOf => {
+            | OpCode::AddressOf
+            | OpCode::Cast(_) => {
                 pop_n(&mut next, 1, ip)?;
                 next.push(None);
             }
             OpCode::Jump(target) | OpCode::Loop(target) => {
                 successors = vec![*target];
             }
-            OpCode::JumpIfFalse(target) | OpCode::JumpIfTrue(target) => {
+            OpCode::JumpIfFalse(target)
+            | OpCode::JumpIfTrue(target)
+            | OpCode::JumpIfNotNil(target) => {
                 next.pop(ip)?;
                 successors = vec![ip + 1, *target];
             }
@@ -631,6 +642,7 @@ impl<'a> Emitter<'a> {
             OpCode::Mul => self.emit_binary("av_mul"),
             OpCode::Div => self.emit_binary("av_div"),
             OpCode::Mod => self.emit_binary("av_mod"),
+            OpCode::Pow => self.emit_binary("av_pow"),
             OpCode::BitAnd => self.emit_binary("av_bit_and"),
             OpCode::BitOr => self.emit_binary("av_bit_or"),
             OpCode::BitXor => self.emit_binary("av_bit_xor"),
@@ -651,6 +663,7 @@ impl<'a> Emitter<'a> {
             }
             OpCode::JumpIfFalse(target) => self.emit_conditional(ip, target, false),
             OpCode::JumpIfTrue(target) => self.emit_conditional(ip, target, true),
+            OpCode::JumpIfNotNil(target) => self.emit_jump_if_not_nil(ip, target),
             OpCode::Call(arity) => self.emit_call(ip, arity, state)?,
             OpCode::Return => {
                 if self.depth > 0 {
@@ -746,6 +759,7 @@ impl<'a> Emitter<'a> {
                 ));
                 self.emit(&format!("  call void @av_ptr(ptr {slot}, ptr {pointer})"));
             }
+            OpCode::Cast(kind) => self.emit_cast(kind),
             OpCode::Print(arity) | OpCode::Println(arity) => {
                 self.emit_print(arity, is_println);
             }
@@ -869,6 +883,32 @@ impl<'a> Emitter<'a> {
         }
         self.terminated = true;
         self.depth -= 1;
+    }
+
+    fn emit_jump_if_not_nil(&mut self, ip: usize, target: usize) {
+        let slot = Self::st(self.depth - 1);
+        let flag = self.new_temp();
+        let condition = self.new_temp();
+        self.emit(&format!("  {flag} = call i32 @av_is_nil(ptr {slot})"));
+        self.emit(&format!("  {condition} = icmp eq i32 {flag}, 0"));
+        self.emit(&format!(
+            "  br i1 {condition}, label %L{target}, label %L{}",
+            ip + 1
+        ));
+        self.terminated = true;
+        self.depth -= 1;
+    }
+
+    fn emit_cast(&mut self, kind: CastKind) {
+        let helper = match kind {
+            CastKind::Int => "av_cast_int",
+            CastKind::Float => "av_cast_float",
+            CastKind::Bool => "av_cast_bool",
+            CastKind::String => "av_cast_string",
+            CastKind::Pointer => "av_cast_ptr",
+        };
+        let slot = Self::st(self.depth - 1);
+        self.emit(&format!("  call void @{helper}(ptr {slot}, ptr {slot})"));
     }
 
     fn emit_call(&mut self, ip: usize, arity: usize, state: &State) -> Result<(), CodegenError> {

@@ -137,6 +137,33 @@ fn test_native_arrays_and_stdlib() {
 }
 
 #[test]
+fn test_native_power_coalesce_and_casts() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+    let stdout = run_native(
+        r#"
+        fn main() {
+            println("pow:", 2 ** 10);
+            let empty = nil;
+            let present = 5;
+            println("coalesce:", empty ?? 42);
+            println("present:", present ?? 42);
+            println("cast:", (7 as f64) / 2);
+            println("trunc:", 3.9 as i64);
+            println("text:", 65 as string);
+        }
+        "#,
+        "fixes",
+    );
+    assert_eq!(
+        stdout,
+        "pow: 1024\ncoalesce: 42\npresent: 5\ncast: 3.5\ntrunc: 3\ntext: 65\n"
+    );
+}
+
+#[test]
 fn test_native_raw_pointers_and_ffi() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native execution test");

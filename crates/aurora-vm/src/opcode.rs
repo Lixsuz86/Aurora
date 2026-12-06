@@ -1,7 +1,62 @@
 //! Virtual Machine instruction set (Opcodes) and Bytecode Chunks.
 
 use crate::value::Value;
-use std::fmt::Write;
+use std::fmt::{self, Write};
+
+/// Target category of a runtime `as` conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CastKind {
+    /// Integer types (`i8`..`i128`, `u8`..`u128`, `isize`, `usize`, `char`).
+    Int,
+    /// Floating point types (`f32`, `f64`).
+    Float,
+    /// Boolean type (`bool`).
+    Bool,
+    /// String type (`string`, `str`).
+    String,
+    /// Raw pointer types (`*const T`, `*mut T`).
+    Pointer,
+}
+
+impl CastKind {
+    /// Encodes the kind as a stable byte for bytecode bundles.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Int => 0,
+            Self::Float => 1,
+            Self::Bool => 2,
+            Self::String => 3,
+            Self::Pointer => 4,
+        }
+    }
+
+    /// Decodes a `CastKind` from its stable byte representation.
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Int),
+            1 => Some(Self::Float),
+            2 => Some(Self::Bool),
+            3 => Some(Self::String),
+            4 => Some(Self::Pointer),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CastKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Bool => "bool",
+            Self::String => "string",
+            Self::Pointer => "pointer",
+        };
+        f.write_str(name)
+    }
+}
 
 /// Bytecode instructions for the Aurora Stack-based Virtual Machine.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +95,7 @@ pub enum OpCode {
     Mul,
     Div,
     Mod,
+    Pow,
     Neg,
 
     // Bitwise
@@ -63,6 +119,8 @@ pub enum OpCode {
     Jump(usize),
     JumpIfFalse(usize),
     JumpIfTrue(usize),
+    /// Pops a value and jumps when it is not `nil` (used by `??`).
+    JumpIfNotNil(usize),
     Loop(usize),
 
     // Function Calls
@@ -90,6 +148,9 @@ pub enum OpCode {
     /// Pops a value, stores it in a fresh linear-memory cell, and pushes the
     /// resulting raw pointer (`&value`).
     AddressOf,
+
+    /// Converts the top of the stack to the given category (`expr as T`).
+    Cast(CastKind),
 
     // Builtins / IO
     Print(usize),
@@ -200,6 +261,7 @@ impl Chunk {
             OpCode::Mul => s.push_str("MUL"),
             OpCode::Div => s.push_str("DIV"),
             OpCode::Mod => s.push_str("MOD"),
+            OpCode::Pow => s.push_str("POW"),
             OpCode::Neg => s.push_str("NEG"),
             OpCode::BitAnd => s.push_str("BIT_AND"),
             OpCode::BitOr => s.push_str("BIT_OR"),
@@ -222,6 +284,9 @@ impl Chunk {
             }
             OpCode::JumpIfTrue(target) => {
                 let _ = write!(s, "{:<16} -> {target:04}", "JUMP_IF_TRUE");
+            }
+            OpCode::JumpIfNotNil(target) => {
+                let _ = write!(s, "{:<16} -> {target:04}", "JUMP_IF_NOT_NIL");
             }
             OpCode::Loop(target) => {
                 let _ = write!(s, "{:<16} -> {target:04}", "LOOP");
@@ -266,6 +331,9 @@ impl Chunk {
             OpCode::Load8 => s.push_str("LOAD_8"),
             OpCode::Store8 => s.push_str("STORE_8"),
             OpCode::AddressOf => s.push_str("ADDRESS_OF"),
+            OpCode::Cast(kind) => {
+                let _ = write!(s, "{:<16} {kind}", "CAST");
+            }
             OpCode::Print(arity) => {
                 let _ = write!(s, "{:<16} arity={arity}", "PRINT");
             }

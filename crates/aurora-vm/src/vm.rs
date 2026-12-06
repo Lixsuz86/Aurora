@@ -2,7 +2,7 @@
 
 use crate::frame::CallFrame;
 use crate::memory::{LinearMemory, MemoryError};
-use crate::opcode::{Chunk, OpCode};
+use crate::opcode::{CastKind, Chunk, OpCode};
 use crate::value::{CompiledFunction, NativeFn, NativeFunction, StructInstance, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -438,6 +438,46 @@ impl Vm {
                         }
                     }
                 }
+                OpCode::Pow => {
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => {
+                            if y < 0 {
+                                #[allow(clippy::cast_precision_loss)]
+                                self.push(Value::Float((x as f64).powf(y as f64)));
+                            } else {
+                                let exponent = u32::try_from(y).map_err(|_| {
+                                    VmError::RuntimeError(
+                                        "integer exponent is too large".to_string(),
+                                    )
+                                })?;
+                                let result = x.checked_pow(exponent).ok_or_else(|| {
+                                    VmError::RuntimeError(
+                                        "integer overflow in exponentiation".to_string(),
+                                    )
+                                })?;
+                                self.push(Value::Int(result));
+                            }
+                        }
+                        #[allow(clippy::cast_precision_loss)]
+                        (Value::Int(x), Value::Float(y)) => {
+                            self.push(Value::Float((x as f64).powf(y)));
+                        }
+                        (Value::Float(x), Value::Float(y)) => self.push(Value::Float(x.powf(y))),
+                        #[allow(clippy::cast_precision_loss)]
+                        (Value::Float(x), Value::Int(y)) => {
+                            self.push(Value::Float(x.powf(y as f64)));
+                        }
+                        (x, y) => {
+                            return Err(VmError::RuntimeError(format!(
+                                "Cannot exponentiate {} by {}",
+                                x.type_name(),
+                                y.type_name()
+                            )))
+                        }
+                    }
+                }
                 OpCode::Neg => {
                     let a = self.pop()?;
                     match a {
@@ -572,6 +612,12 @@ impl Vm {
                 OpCode::JumpIfTrue(target) => {
                     let cond = self.pop()?;
                     if cond.is_truthy() {
+                        self.frames.last_mut().unwrap().ip = target;
+                    }
+                }
+                OpCode::JumpIfNotNil(target) => {
+                    let value = self.pop()?;
+                    if value != Value::Nil {
                         self.frames.last_mut().unwrap().ip = target;
                     }
                 }
@@ -841,6 +887,10 @@ impl Vm {
                     }
                     self.push(Value::Pointer(ptr));
                 }
+                OpCode::Cast(kind) => {
+                    let value = self.pop()?;
+                    self.push(cast_value(value, kind)?);
+                }
 
                 // Builtins / IO
                 OpCode::Print(arity) => {
@@ -876,6 +926,62 @@ impl Vm {
 
         self.pop().or(Ok(Value::Nil))
     }
+}
+
+/// Applies a runtime `as` conversion to `value`.
+#[allow(clippy::cast_precision_loss)]
+fn cast_value(value: Value, kind: CastKind) -> Result<Value, VmError> {
+    match kind {
+        CastKind::Int => match value {
+            Value::Int(i) => Ok(Value::Int(i)),
+            Value::Float(f) => Ok(Value::Int(f as i64)),
+            Value::Bool(b) => Ok(Value::Int(i64::from(b))),
+            Value::Pointer(p) => Ok(Value::Int(p as i64)),
+            Value::String(s) => parse_int_string(&s),
+            other => Err(cast_error(&other, kind)),
+        },
+        CastKind::Float => match value {
+            Value::Int(i) => Ok(Value::Float(i as f64)),
+            Value::Float(f) => Ok(Value::Float(f)),
+            Value::Bool(b) => Ok(Value::Float(if b { 1.0 } else { 0.0 })),
+            Value::String(s) => parse_float_string(&s),
+            other => Err(cast_error(&other, kind)),
+        },
+        CastKind::Bool => Ok(Value::Bool(value.is_truthy())),
+        CastKind::String => Ok(Value::from(value.to_string())),
+        CastKind::Pointer => match value {
+            Value::Pointer(p) => Ok(Value::Pointer(p)),
+            Value::Int(i) => Ok(Value::Pointer(i as usize)),
+            Value::Nil => Ok(Value::Pointer(0)),
+            other => Err(cast_error(&other, kind)),
+        },
+    }
+}
+
+fn parse_int_string(text: &str) -> Result<Value, VmError> {
+    let trimmed = text.trim();
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Ok(Value::Int(value));
+    }
+    // A single character string behaves like a `char` and casts to its
+    // Unicode scalar value.
+    let mut chars = trimmed.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        return Ok(Value::Int(ch as i64));
+    }
+    Err(VmError::RuntimeError(format!(
+        "cannot cast string '{text}' to int"
+    )))
+}
+
+fn parse_float_string(text: &str) -> Result<Value, VmError> {
+    text.trim().parse::<f64>().map(Value::Float).map_err(|_| {
+        VmError::RuntimeError(format!("cannot cast string '{text}' to float"))
+    })
+}
+
+fn cast_error(value: &Value, kind: CastKind) -> VmError {
+    VmError::RuntimeError(format!("cannot cast {} to {kind}", value.type_name()))
 }
 
 #[cfg(test)]

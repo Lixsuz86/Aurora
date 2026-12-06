@@ -168,6 +168,65 @@ fn test_end_to_end_for_range_loop() {
 }
 
 #[test]
+fn test_end_to_end_power_operator() {
+    let src = r"
+    fn main() -> i64 {
+        return 2 ** 10;
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Int(1024));
+}
+
+#[test]
+fn test_end_to_end_power_float() {
+    let src = r"
+    fn main() -> f64 {
+        return 2.0 ** 0.5;
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    match res.unwrap() {
+        Value::Float(value) => assert!((value - 2.0_f64.sqrt()).abs() < 1e-12),
+        other => panic!("expected float result, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_end_to_end_null_coalescing() {
+    let src = r"
+    fn main() -> i64 {
+        let empty = nil;
+        let present = 5;
+        assert_eq(empty ?? 42, 42);
+        assert_eq(present ?? 42, 5);
+        return empty ?? 7;
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Int(7));
+}
+
+#[test]
+fn test_end_to_end_runtime_casts() {
+    let src = r#"
+    fn main() -> f64 {
+        let ratio = (7 as f64) / 2;
+        assert_eq(3.9 as i64, 3);
+        assert_eq('A' as i64, 65);
+        assert_eq(65 as string, "65");
+        return ratio;
+    }
+    "#;
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Float(3.5));
+}
+
+#[test]
 fn test_end_to_end_match_statement() {
     let src = r"
     fn classify(x: i64) -> i64 {

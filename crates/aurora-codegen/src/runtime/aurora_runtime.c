@@ -190,6 +190,10 @@ static AvArray *av_as_array(Av *value) {
     return (AvArray *)value->p;
 }
 
+int32_t av_is_nil(Av *value) {
+    return value->tag == AV_NIL;
+}
+
 int32_t av_truthy(Av *value) {
     switch (value->tag) {
     case AV_NIL:
@@ -447,6 +451,35 @@ void av_mod(Av *out, Av *a, Av *b) {
     av_int(out, av_as_int(a) % av_as_int(b));
 }
 
+void av_pow(Av *out, Av *a, Av *b) {
+    if (a->tag == AV_FLOAT || b->tag == AV_FLOAT) {
+        av_float(out, pow(av_as_double(a), av_as_double(b)));
+        return;
+    }
+    int64_t base = av_as_int(a);
+    int64_t exponent = av_as_int(b);
+    if (exponent < 0) {
+        av_float(out, pow((double)base, (double)exponent));
+        return;
+    }
+    int64_t result = 1;
+    int64_t factor = base;
+    while (exponent > 0) {
+        if (exponent & 1) {
+            if (__builtin_mul_overflow(result, factor, &result)) {
+                av_die("integer overflow in exponentiation");
+            }
+        }
+        exponent >>= 1;
+        if (exponent > 0) {
+            if (__builtin_mul_overflow(factor, factor, &factor)) {
+                av_die("integer overflow in exponentiation");
+            }
+        }
+    }
+    av_int(out, result);
+}
+
 void av_neg(Av *out, Av *a) {
     if (a->tag == AV_FLOAT) {
         av_float(out, -a->f);
@@ -545,6 +578,97 @@ void av_less(Av *out, Av *a, Av *b) {
 
 void av_less_equal(Av *out, Av *a, Av *b) {
     av_bool(out, av_compare(a, b) <= 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Runtime casts (`expr as T`)                                               */
+/* ------------------------------------------------------------------------- */
+
+void av_cast_int(Av *out, Av *value) {
+    switch (value->tag) {
+    case AV_INT:
+        av_int(out, value->i);
+        break;
+    case AV_FLOAT:
+        av_int(out, (int64_t)value->f);
+        break;
+    case AV_BOOL:
+        av_int(out, value->i);
+        break;
+    case AV_PTR:
+        av_int(out, (int64_t)(intptr_t)value->p);
+        break;
+    case AV_STRING: {
+        const char *text = (const char *)value->p;
+        char *end = NULL;
+        long long parsed = strtoll(text, &end, 10);
+        if (end != text) {
+            av_int(out, (int64_t)parsed);
+        } else if (text[0] != '\0' && text[1] == '\0') {
+            av_int(out, (int64_t)(unsigned char)text[0]);
+        } else {
+            av_die("cannot cast string to int");
+        }
+        break;
+    }
+    default:
+        av_die("cannot cast value to int");
+        break;
+    }
+}
+
+void av_cast_float(Av *out, Av *value) {
+    switch (value->tag) {
+    case AV_INT:
+        av_float(out, (double)value->i);
+        break;
+    case AV_FLOAT:
+        av_float(out, value->f);
+        break;
+    case AV_BOOL:
+        av_float(out, value->i ? 1.0 : 0.0);
+        break;
+    case AV_STRING: {
+        const char *text = (const char *)value->p;
+        char *end = NULL;
+        double parsed = strtod(text, &end);
+        if (end == text) {
+            av_die("cannot cast string to float");
+        }
+        av_float(out, parsed);
+        break;
+    }
+    default:
+        av_die("cannot cast value to float");
+        break;
+    }
+}
+
+void av_cast_bool(Av *out, Av *value) {
+    av_bool(out, av_truthy(value));
+}
+
+void av_cast_string(Av *out, Av *value) {
+    char *text = av_format(value);
+    av_string(out, text);
+    free(text);
+}
+
+void av_cast_ptr(Av *out, Av *value) {
+    switch (value->tag) {
+    case AV_PTR:
+        av_ptr(out, value->p);
+        break;
+    case AV_INT:
+        av_ptr(out, (void *)(intptr_t)value->i);
+        break;
+    case AV_NIL:
+        av_ptr(out, NULL);
+        break;
+    default:
+        av_die("cannot cast value to pointer");
+        break;
+    }
 }
 
 /* ------------------------------------------------------------------------- */

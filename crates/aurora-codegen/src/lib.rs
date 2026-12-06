@@ -15,6 +15,7 @@ use aurora_ast::ast::Program;
 use aurora_vm::BytecodeCompiler;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 pub use ir::generate_ir;
@@ -159,11 +160,21 @@ pub fn find_clang() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+/// Monotonic counter that guarantees a unique temporary directory even when
+/// several compilations start within the same clock tick (for example parallel
+/// tests). `SystemTime` alone is too coarse on some platforms and caused
+/// concurrent builds to overwrite each other's `module.ll`.
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn temp_directory() -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    std::env::temp_dir().join(format!("aurora-aot-{}-{nanos}", std::process::id()))
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "aurora-aot-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
 }
 
 fn cleanup(path: &Path) {

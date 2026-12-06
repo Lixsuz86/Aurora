@@ -1,6 +1,6 @@
 //! Bytecode Compiler transforming Aurora AST into executable VM Bytecode Chunks.
 
-use crate::opcode::{Chunk, OpCode};
+use crate::opcode::{CastKind, Chunk, OpCode};
 use crate::value::{CompiledFunction, Value};
 use aurora_ast::ast::{
     AssignOp, BinaryOp, Block, Expr, ExprKind, FunctionDecl, ItemKind, Literal, PatternKind,
@@ -351,6 +351,18 @@ impl FunctionCompiler {
                             self.emit_op(OpCode::Call(1), line);
                         }
                     }
+                    BinaryOp::NullCoalesce => {
+                        // `left ?? right`: keep `left` when it is not nil,
+                        // otherwise discard it and evaluate `right`.
+                        self.compile_expr(left)?;
+                        self.emit_op(OpCode::Dup, line);
+                        let jump_idx = self.chunk.code.len();
+                        self.emit_op(OpCode::JumpIfNotNil(0), line);
+                        self.emit_op(OpCode::Pop, line);
+                        self.compile_expr(right)?;
+                        let target = self.chunk.code.len();
+                        self.chunk.code[jump_idx] = OpCode::JumpIfNotNil(target);
+                    }
                     _ => {
                         self.compile_expr(left)?;
                         self.compile_expr(right)?;
@@ -371,14 +383,11 @@ impl FunctionCompiler {
                             BinaryOp::LtEq => self.emit_op(OpCode::LessEqual, line),
                             BinaryOp::Gt => self.emit_op(OpCode::Greater, line),
                             BinaryOp::GtEq => self.emit_op(OpCode::GreaterEqual, line),
-                            BinaryOp::Power => {
-                                // Simple integer power emulation
-                                self.emit_op(OpCode::Mul, line);
-                            }
-                            BinaryOp::NullCoalesce => {
-                                self.emit_op(OpCode::Pop, line);
-                            }
-                            BinaryOp::And | BinaryOp::Or | BinaryOp::Pipe => unreachable!(),
+                            BinaryOp::Power => self.emit_op(OpCode::Pow, line),
+                            BinaryOp::And
+                            | BinaryOp::Or
+                            | BinaryOp::Pipe
+                            | BinaryOp::NullCoalesce => unreachable!(),
                         }
                     }
                 }
@@ -698,8 +707,9 @@ impl FunctionCompiler {
                 #[allow(clippy::cast_possible_wrap)]
                 self.emit_constant(Value::Int(align as i64), line)?;
             }
-            ExprKind::Cast { expr, .. } => {
+            ExprKind::Cast { expr, target_type } => {
                 self.compile_expr(expr)?;
+                self.emit_op(OpCode::Cast(cast_kind(target_type)), line);
             }
             other => {
                 return Err(CompileError::UnsupportedSyntax(format!("{other:?}")));
@@ -860,6 +870,27 @@ impl BytecodeCompiler {
         compiler.compile_block(&decl.body)?;
 
         Ok(compiler.finish())
+    }
+}
+
+/// Maps a target type expression to the runtime conversion category used by
+/// `OpCode::Cast`.
+fn cast_kind(ty: &TypeExpr) -> CastKind {
+    match &ty.kind {
+        TypeExprKind::Named(ident) => match ident.name.as_str() {
+            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+            | "u128" | "usize" | "int" | "uint" | "byte" => CastKind::Int,
+            "f32" | "f64" | "float" => CastKind::Float,
+            "bool" => CastKind::Bool,
+            _ => CastKind::String,
+        },
+        TypeExprKind::Pointer { .. } | TypeExprKind::Reference { .. } => CastKind::Pointer,
+        TypeExprKind::Optional(inner) => cast_kind(inner),
+        TypeExprKind::Generic { .. }
+        | TypeExprKind::Array { .. }
+        | TypeExprKind::Tuple(_)
+        | TypeExprKind::Function { .. }
+        | TypeExprKind::Unit => CastKind::String,
     }
 }
 
