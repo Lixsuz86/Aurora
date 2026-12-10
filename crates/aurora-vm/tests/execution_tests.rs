@@ -325,3 +325,108 @@ fn test_end_to_end_struct_field_assignment() {
     let (res, _) = run_aurora_source(src);
     assert_eq!(res.unwrap(), Value::Int(42));
 }
+
+#[test]
+fn test_end_to_end_generics() {
+    let src = r"
+    struct Pair<T> {
+        first: T,
+        second: T,
+    }
+
+    impl<T> Pair<T> {
+        fn first_value(self) -> T {
+            return self.first;
+        }
+    }
+
+    enum Holder<T> {
+        Empty,
+        Value(T),
+    }
+
+    fn pair_up<T>(a: T, b: T) -> Pair<T> {
+        return Pair { first: a, second: b };
+    }
+
+    fn main() -> i64 {
+        let pair: Pair<i64> = pair_up(4, 5);
+        let holder: Holder<i64> = Holder::Value(9);
+        let payload = match holder {
+            Holder::Value(value) => value,
+            Holder::Empty => 0,
+        };
+        return pair.first_value() + payload;
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Int(13));
+}
+
+#[test]
+fn test_end_to_end_nested_generics() {
+    let src = r"
+    struct Box<T> {
+        value: T,
+    }
+
+    fn main() -> i64 {
+        let inner = Box { value: 20 };
+        let outer: Box<Box<i64>> = Box { value: inner };
+        return outer.value.value + 22;
+    }
+    ";
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::Int(42));
+}
+
+#[test]
+fn test_end_to_end_traits_and_default_methods() {
+    let src = r#"
+    trait Greeter {
+        fn name(self) -> string;
+        fn greet(self) -> string {
+            return "Hello, " + self.name();
+        }
+    }
+
+    struct English {
+        name: string,
+    }
+
+    struct Spanish {
+        name: string,
+    }
+
+    impl Greeter for English {
+        fn name(self) -> string {
+            return self.name;
+        }
+
+        fn greet(self) -> string {
+            return "Hi, " + self.name + "!";
+        }
+    }
+
+    impl Greeter for Spanish {
+        fn name(self) -> string {
+            return self.name;
+        }
+    }
+
+    fn welcome(person: Greeter) -> string {
+        return person.greet();
+    }
+
+    fn main() -> string {
+        let ada = English { name: "Ada" };
+        let luis = Spanish { name: "Luis" };
+        return welcome(ada) + " " + welcome(luis);
+    }
+    "#;
+
+    let (res, _) = run_aurora_source(src);
+    assert_eq!(res.unwrap(), Value::from("Hi, Ada! Hello, Luis"));
+}

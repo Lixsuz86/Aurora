@@ -4,19 +4,51 @@ use crate::error::SemanticError;
 use crate::symbol::{Symbol, SymbolKind, SymbolTable};
 use crate::types::Type;
 use aurora_ast::{
-    BinaryOp, Block, Expr, ExprKind, FunctionDecl, Item, ItemKind, Literal, MatchArm, Pattern,
-    Program, Stmt, StmtKind, UnaryOp,
+    BinaryOp, Block, EnumVariantKind, Expr, ExprKind, FunctionDecl, Item, ItemKind, Literal,
+    MatchArm, Pattern, Program, Stmt, StmtKind, TypeExpr, TypeExprKind, TypeParam, UnaryOp,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Signature of a method declared by a trait.
+#[derive(Debug, Clone)]
+struct TraitMethod {
+    name: String,
+    params: Vec<Type>,
+    return_type: Type,
+    is_unsafe: bool,
+    /// `true` when the trait supplies a default implementation body.
+    has_body: bool,
+}
+
+/// Metadata collected for a trait declaration.
+#[derive(Debug, Clone)]
+struct TraitInfo {
+    type_params: Vec<String>,
+    methods: Vec<TraitMethod>,
+}
 
 /// Semantic analyzer that validates types, scoping, mutability, and safety rules.
 #[derive(Debug, Clone)]
 pub struct SemanticAnalyzer {
     symbol_table: SymbolTable,
     struct_defs: HashMap<String, Vec<(String, Type)>>,
+    /// Generic parameter names for each struct, in declaration order.
+    struct_params: HashMap<String, Vec<String>>,
+    /// Raw field type syntax, used to instantiate generic structs.
+    struct_field_asts: HashMap<String, Vec<(String, TypeExpr)>>,
     enum_defs: HashMap<String, Vec<(String, Vec<Type>)>>,
+    /// Generic parameter names for each enum, in declaration order.
+    enum_params: HashMap<String, Vec<String>>,
+    /// Raw variant syntax, used to instantiate generic enums.
+    enum_variant_asts: HashMap<String, Vec<(String, EnumVariantKind)>>,
+    /// Traits declared in the program, keyed by name.
+    trait_defs: HashMap<String, TraitInfo>,
+    /// `trait name -> set of types` that implement it.
+    trait_impls: HashMap<String, HashSet<String>>,
     /// Methods declared in `impl` blocks, keyed by target type and method name.
     methods: HashMap<String, HashMap<String, Type>>,
+    /// Type parameters active while resolving a declaration (treated as unknown).
+    active_type_params: Vec<String>,
     current_return_type: Option<Type>,
     unsafe_depth: usize,
     errors: Vec<SemanticError>,
@@ -27,8 +59,15 @@ impl Default for SemanticAnalyzer {
         Self {
             symbol_table: SymbolTable::new(),
             struct_defs: HashMap::new(),
+            struct_params: HashMap::new(),
+            struct_field_asts: HashMap::new(),
             enum_defs: HashMap::new(),
+            enum_params: HashMap::new(),
+            enum_variant_asts: HashMap::new(),
+            trait_defs: HashMap::new(),
+            trait_impls: HashMap::new(),
             methods: HashMap::new(),
+            active_type_params: Vec::new(),
             current_return_type: None,
             unsafe_depth: 0,
             errors: Vec::new(),
@@ -61,8 +100,8 @@ impl SemanticAnalyzer {
     pub fn analyze_program(&mut self, program: &Program) -> Result<(), Vec<SemanticError>> {
         self.errors.clear();
 
-        // Pass 1a: Collect nominal type declarations first so functions can
-        // resolve parameter and return types to the correct Struct/Enum kind.
+        // Pass 1a: Collect nominal struct/enum declarations first so type
+        // parameters, fields, methods, and trait signatures can resolve them.
         for item in &program.items {
             if matches!(
                 item.kind,
@@ -72,11 +111,21 @@ impl SemanticAnalyzer {
             }
         }
 
-        // Pass 1b: Collect functions, impl methods, and foreign declarations.
+        // Pass 1b: Collect trait declarations once all nominal types are known.
+        for item in &program.items {
+            if matches!(item.kind, ItemKind::Trait(_)) {
+                self.collect_declaration(item);
+            }
+        }
+
+        // Pass 1c: Collect functions, impl methods, and foreign declarations.
         for item in &program.items {
             if !matches!(
                 item.kind,
-                ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_)
+                ItemKind::Struct(_)
+                    | ItemKind::Enum(_)
+                    | ItemKind::TypeAlias(_)
+                    | ItemKind::Trait(_)
             ) {
                 self.collect_declaration(item);
             }
@@ -106,13 +155,25 @@ impl SemanticAnalyzer {
     fn collect_declaration(&mut self, item: &Item) {
         match &item.kind {
             ItemKind::Struct(st) => {
+                let params = type_param_names(&st.type_params);
+                let old = std::mem::replace(&mut self.active_type_params, params.clone());
                 let fields = st
                     .fields
                     .iter()
-                    .map(|f| (f.name.name.clone(), Type::from_ast(&f.ty)))
+                    .map(|f| (f.name.name.clone(), self.resolve_type(&f.ty)))
                     .collect::<Vec<_>>();
+                self.active_type_params = old;
+
                 self.struct_defs
                     .insert(st.name.name.clone(), fields.clone());
+                self.struct_params.insert(st.name.name.clone(), params);
+                self.struct_field_asts.insert(
+                    st.name.name.clone(),
+                    st.fields
+                        .iter()
+                        .map(|f| (f.name.name.clone(), f.ty.clone()))
+                        .collect(),
+                );
                 self.symbol_table.insert(Symbol {
                     name: st.name.name.clone(),
                     ty: Type::Struct {
@@ -125,25 +186,36 @@ impl SemanticAnalyzer {
                 });
             }
             ItemKind::Enum(en) => {
+                let params = type_param_names(&en.type_params);
+                let old = std::mem::replace(&mut self.active_type_params, params.clone());
                 let variants = en
                     .variants
                     .iter()
                     .map(|v| {
                         let types = match &v.kind {
-                            aurora_ast::EnumVariantKind::Unit => Vec::new(),
-                            aurora_ast::EnumVariantKind::Tuple(types) => {
-                                types.iter().map(Type::from_ast).collect()
+                            EnumVariantKind::Unit => Vec::new(),
+                            EnumVariantKind::Tuple(types) => {
+                                types.iter().map(|ty| self.resolve_type(ty)).collect()
                             }
-                            aurora_ast::EnumVariantKind::Struct(fields) => {
-                                fields.iter().map(|f| Type::from_ast(&f.ty)).collect()
+                            EnumVariantKind::Struct(fields) => {
+                                fields.iter().map(|f| self.resolve_type(&f.ty)).collect()
                             }
                         };
                         (v.name.name.clone(), types)
                     })
                     .collect::<Vec<_>>();
+                self.active_type_params = old;
 
                 self.enum_defs
                     .insert(en.name.name.clone(), variants.clone());
+                self.enum_params.insert(en.name.name.clone(), params);
+                self.enum_variant_asts.insert(
+                    en.name.name.clone(),
+                    en.variants
+                        .iter()
+                        .map(|v| (v.name.name.clone(), v.kind.clone()))
+                        .collect(),
+                );
                 self.symbol_table.insert(Symbol {
                     name: en.name.name.clone(),
                     ty: Type::Enum {
@@ -156,6 +228,10 @@ impl SemanticAnalyzer {
                 });
             }
             ItemKind::Function(func) => {
+                let old = std::mem::replace(
+                    &mut self.active_type_params,
+                    type_param_names(&func.type_params),
+                );
                 let params = func
                     .params
                     .iter()
@@ -165,6 +241,7 @@ impl SemanticAnalyzer {
                     .return_type
                     .as_ref()
                     .map_or(Type::Unit, |ty| self.resolve_type(ty));
+                self.active_type_params = old;
 
                 self.symbol_table.insert(Symbol::new_fn(
                     func.name.name.clone(),
@@ -183,6 +260,61 @@ impl SemanticAnalyzer {
                     is_mutable: false,
                     span: ta.name.span,
                 });
+            }
+            ItemKind::Trait(tr) => {
+                let params = type_param_names(&tr.type_params);
+                let mut trait_methods = Vec::new();
+                let mut signatures = Vec::new();
+
+                for method in &tr.methods {
+                    let has_self = method
+                        .params
+                        .first()
+                        .is_some_and(|param| param.name.name == "self");
+                    let mut active = params.clone();
+                    active.extend(type_param_names(&method.type_params));
+                    let old = std::mem::replace(&mut self.active_type_params, active);
+
+                    let param_types = method
+                        .params
+                        .iter()
+                        .skip(usize::from(has_self))
+                        .map(|p| self.resolve_type(&p.type_annotation))
+                        .collect::<Vec<_>>();
+                    let return_type = method
+                        .return_type
+                        .as_ref()
+                        .map_or(Type::Unit, |ty| self.resolve_type(ty));
+                    self.active_type_params = old;
+
+                    trait_methods.push(TraitMethod {
+                        name: method.name.name.clone(),
+                        params: param_types.clone(),
+                        return_type: return_type.clone(),
+                        is_unsafe: method.is_unsafe,
+                        has_body: method.has_body,
+                    });
+                    signatures.push((
+                        method.name.name.clone(),
+                        Type::Function {
+                            params: param_types,
+                            return_type: Box::new(return_type),
+                            is_unsafe: method.is_unsafe,
+                        },
+                    ));
+                }
+
+                self.trait_defs.insert(
+                    tr.name.name.clone(),
+                    TraitInfo {
+                        type_params: params,
+                        methods: trait_methods,
+                    },
+                );
+                let methods = self.methods.entry(tr.name.name.clone()).or_default();
+                for (name, ty) in signatures {
+                    methods.insert(name, ty);
+                }
             }
             ItemKind::ExternBlock(block) => {
                 // Foreign functions follow the C ABI and are inherently unsafe
@@ -207,40 +339,140 @@ impl SemanticAnalyzer {
                     ));
                 }
             }
-            ItemKind::Trait(_) | ItemKind::Use(_) => {
-                // Handled in subsequent passes
+            ItemKind::Use(_) => {
+                // Imports are resolved by the runtime/module loader.
             }
             ItemKind::Impl(impl_decl) => {
                 let Some(type_name) = impl_target_name(&impl_decl.target_type) else {
                     return;
                 };
-                let mut signatures = Vec::new();
+                let impl_params = type_param_names(&impl_decl.type_params);
+                let mut provided: HashMap<String, Type> = HashMap::new();
+
                 for method in &impl_decl.methods {
                     let has_self = method
                         .params
                         .first()
                         .is_some_and(|param| param.name.name == "self");
+                    let mut active = impl_params.clone();
+                    active.extend(type_param_names(&method.type_params));
+                    let old = std::mem::replace(&mut self.active_type_params, active);
+
                     let param_types = method
                         .params
                         .iter()
                         .skip(usize::from(has_self))
                         .map(|p| self.resolve_type(&p.type_annotation))
-                        .collect();
+                        .collect::<Vec<_>>();
                     let return_type = method
                         .return_type
                         .as_ref()
                         .map_or(Type::Unit, |ty| self.resolve_type(ty));
-                    signatures.push((
+                    self.active_type_params = old;
+
+                    provided.insert(
                         method.name.name.clone(),
                         Type::Function {
                             params: param_types,
                             return_type: Box::new(return_type),
                             is_unsafe: method.is_unsafe,
                         },
-                    ));
+                    );
                 }
+
+                if let Some(trait_ident) = &impl_decl.trait_name {
+                    match self.trait_defs.get(&trait_ident.name).cloned() {
+                        None => {
+                            self.errors.push(SemanticError::Custom {
+                                message: format!("unknown trait '{}'", trait_ident.name),
+                                span: trait_ident.span,
+                            });
+                        }
+                        Some(trait_info) => {
+                            if trait_info.type_params.len() != impl_decl.type_params.len() {
+                                self.errors.push(SemanticError::ArityMismatch {
+                                    expected: trait_info.type_params.len(),
+                                    found: impl_decl.type_params.len(),
+                                    span: impl_decl.target_type.span,
+                                });
+                            }
+                            for trait_method in &trait_info.methods {
+                                match provided.get(&trait_method.name) {
+                                    Some(Type::Function {
+                                        params,
+                                        return_type,
+                                        ..
+                                    }) => {
+                                        if params.len() != trait_method.params.len() {
+                                            self.errors.push(SemanticError::ArityMismatch {
+                                                expected: trait_method.params.len(),
+                                                found: params.len(),
+                                                span: impl_decl.target_type.span,
+                                            });
+                                            continue;
+                                        }
+                                        for (found, expected) in
+                                            params.iter().zip(trait_method.params.iter())
+                                        {
+                                            if !self.can_assign(found, expected)
+                                                && !self.can_assign(expected, found)
+                                            {
+                                                self.errors.push(SemanticError::TypeMismatch {
+                                                    expected: expected.clone(),
+                                                    found: found.clone(),
+                                                    span: impl_decl.target_type.span,
+                                                });
+                                            }
+                                        }
+                                        if !self.can_assign(return_type, &trait_method.return_type)
+                                            && !self
+                                                .can_assign(&trait_method.return_type, return_type)
+                                        {
+                                            self.errors.push(SemanticError::TypeMismatch {
+                                                expected: trait_method.return_type.clone(),
+                                                found: (**return_type).clone(),
+                                                span: impl_decl.target_type.span,
+                                            });
+                                        }
+                                    }
+                                    None => {
+                                        if trait_method.has_body {
+                                            // Use the trait's default implementation.
+                                            provided.insert(
+                                                trait_method.name.clone(),
+                                                Type::Function {
+                                                    params: trait_method.params.clone(),
+                                                    return_type: Box::new(
+                                                        trait_method.return_type.clone(),
+                                                    ),
+                                                    is_unsafe: trait_method.is_unsafe,
+                                                },
+                                            );
+                                        } else {
+                                            self.errors.push(SemanticError::Custom {
+                                                message: format!(
+                                                    "missing implementation of trait method '{}.{}' for type '{}'",
+                                                    trait_ident.name,
+                                                    trait_method.name,
+                                                    type_name
+                                                ),
+                                                span: impl_decl.target_type.span,
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.trait_impls
+                                .entry(trait_ident.name.clone())
+                                .or_default()
+                                .insert(type_name.clone());
+                        }
+                    }
+                }
+
                 let methods = self.methods.entry(type_name).or_default();
-                for (name, ty) in signatures {
+                for (name, ty) in provided {
                     methods.insert(name, ty);
                 }
             }
@@ -248,26 +480,150 @@ impl SemanticAnalyzer {
     }
 
     /// Resolves a syntactic type, replacing bare custom names with the full
-    /// struct or enum definition collected in pass 1.
-    fn resolve_type(&self, ty: &aurora_ast::TypeExpr) -> Type {
-        let base = Type::from_ast(ty);
-        if let Type::Struct { name, fields } = &base {
-            if fields.is_empty() {
-                if let Some(fields) = self.struct_defs.get(name) {
-                    return Type::Struct {
-                        name: name.clone(),
-                        fields: fields.clone(),
-                    };
+    /// struct, enum, or trait definition collected in pass 1.
+    fn resolve_type(&self, ty: &TypeExpr) -> Type {
+        match &ty.kind {
+            TypeExprKind::Named(id) => {
+                if id.name == "Self" || self.active_type_params.iter().any(|p| p == &id.name) {
+                    return Type::Unknown;
                 }
-                if let Some(variants) = self.enum_defs.get(name) {
-                    return Type::Enum {
-                        name: name.clone(),
-                        variants: variants.clone(),
-                    };
+                match id.name.as_str() {
+                    "i8" | "i16" | "i32" | "i64" | "int" | "i128" | "isize" | "u8" | "byte"
+                    | "u16" | "u32" | "u64" | "uint" | "u128" | "usize" | "f32" | "f64"
+                    | "float" | "bool" | "char" | "string" | "str" | "void" | "unit" | "auto" => {
+                        Type::from_ast(ty)
+                    }
+                    name => {
+                        if let Some(fields) = self.struct_defs.get(name) {
+                            Type::Struct {
+                                name: name.to_string(),
+                                fields: fields.clone(),
+                            }
+                        } else if let Some(variants) = self.enum_defs.get(name) {
+                            Type::Enum {
+                                name: name.to_string(),
+                                variants: variants.clone(),
+                            }
+                        } else if self.trait_defs.contains_key(name) {
+                            Type::Trait {
+                                name: name.to_string(),
+                            }
+                        } else {
+                            Type::from_ast(ty)
+                        }
+                    }
                 }
             }
+            TypeExprKind::Generic { name, args } => {
+                let resolved_args: Vec<Type> =
+                    args.iter().map(|arg| self.resolve_type(arg)).collect();
+                match name.name.as_str() {
+                    "Option" if resolved_args.len() == 1 => {
+                        Type::Optional(Box::new(resolved_args[0].clone()))
+                    }
+                    "Array" if resolved_args.len() == 1 => Type::Array {
+                        element: Box::new(resolved_args[0].clone()),
+                        size: None,
+                    },
+                    _ => self
+                        .instantiate_struct(&name.name, &resolved_args)
+                        .or_else(|| self.instantiate_enum(&name.name, &resolved_args))
+                        .unwrap_or(Type::Unknown),
+                }
+            }
+            TypeExprKind::Optional(inner) => Type::Optional(Box::new(self.resolve_type(inner))),
+            TypeExprKind::Array { element, size } => Type::Array {
+                element: Box::new(self.resolve_type(element)),
+                size: *size,
+            },
+            TypeExprKind::Tuple(types) => {
+                Type::Tuple(types.iter().map(|ty| self.resolve_type(ty)).collect())
+            }
+            TypeExprKind::Pointer { inner, is_mutable } => Type::Pointer {
+                inner: Box::new(self.resolve_type(inner)),
+                is_mutable: *is_mutable,
+            },
+            TypeExprKind::Reference { inner, is_mutable } => Type::Reference {
+                inner: Box::new(self.resolve_type(inner)),
+                is_mutable: *is_mutable,
+            },
+            TypeExprKind::Function {
+                params,
+                return_type,
+            } => Type::Function {
+                params: params.iter().map(|ty| self.resolve_type(ty)).collect(),
+                return_type: Box::new(self.resolve_type(return_type)),
+                is_unsafe: false,
+            },
+            TypeExprKind::Unit => Type::Unit,
         }
-        base
+    }
+
+    /// Instantiates a generic struct with the supplied type arguments.
+    fn instantiate_struct(&self, name: &str, args: &[Type]) -> Option<Type> {
+        let params = self.struct_params.get(name)?;
+        let fields_ast = self.struct_field_asts.get(name)?;
+        let subst: HashMap<String, Type> =
+            params.iter().cloned().zip(args.iter().cloned()).collect();
+        let fields = fields_ast
+            .iter()
+            .map(|(field, ty)| (field.clone(), substitute_ast(ty, &subst)))
+            .collect();
+        Some(Type::Struct {
+            name: name.to_string(),
+            fields,
+        })
+    }
+
+    /// Instantiates a generic enum with the supplied type arguments.
+    fn instantiate_enum(&self, name: &str, args: &[Type]) -> Option<Type> {
+        let params = self.enum_params.get(name)?;
+        let variants_ast = self.enum_variant_asts.get(name)?;
+        let subst: HashMap<String, Type> =
+            params.iter().cloned().zip(args.iter().cloned()).collect();
+        let variants = variants_ast
+            .iter()
+            .map(|(variant, kind)| {
+                let types = match kind {
+                    EnumVariantKind::Unit => Vec::new(),
+                    EnumVariantKind::Tuple(types) => {
+                        types.iter().map(|ty| substitute_ast(ty, &subst)).collect()
+                    }
+                    EnumVariantKind::Struct(fields) => fields
+                        .iter()
+                        .map(|field| substitute_ast(&field.ty, &subst))
+                        .collect(),
+                };
+                (variant.clone(), types)
+            })
+            .collect();
+        Some(Type::Enum {
+            name: name.to_string(),
+            variants,
+        })
+    }
+
+    /// Returns whether a value of `from` may be used where `to` is expected.
+    ///
+    /// In addition to the normal coercion rules this accepts a concrete type
+    /// where a trait is expected when the type has a matching `impl`.
+    fn can_assign(&self, from: &Type, to: &Type) -> bool {
+        if from.can_coerce_to(to) {
+            return true;
+        }
+        if let Type::Trait { name: trait_name } = to {
+            match from {
+                Type::Trait { name } => return name == trait_name,
+                Type::Struct { name, .. } | Type::Enum { name, .. } => {
+                    return self
+                        .trait_impls
+                        .get(trait_name)
+                        .is_some_and(|impls| impls.contains(name));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     // =========================================================================
@@ -277,15 +633,39 @@ impl SemanticAnalyzer {
         match &item.kind {
             ItemKind::Function(func) => self.check_function(func),
             ItemKind::Impl(impl_decl) => {
+                let old = std::mem::replace(
+                    &mut self.active_type_params,
+                    type_param_names(&impl_decl.type_params),
+                );
                 for method in &impl_decl.methods {
-                    self.check_function(method);
+                    if method.has_body {
+                        self.check_function(method);
+                    }
                 }
+                self.active_type_params = old;
+            }
+            ItemKind::Trait(tr) => {
+                let old = std::mem::replace(
+                    &mut self.active_type_params,
+                    type_param_names(&tr.type_params),
+                );
+                // Only default implementations have a body to check.
+                for method in &tr.methods {
+                    if method.has_body {
+                        self.check_function(method);
+                    }
+                }
+                self.active_type_params = old;
             }
             _ => {}
         }
     }
 
     fn check_function(&mut self, func: &FunctionDecl) {
+        let mut active = self.active_type_params.clone();
+        active.extend(type_param_names(&func.type_params));
+        let old_active = std::mem::replace(&mut self.active_type_params, active);
+
         let return_type = func
             .return_type
             .as_ref()
@@ -316,6 +696,7 @@ impl SemanticAnalyzer {
         self.symbol_table.exit_scope();
         self.unsafe_depth = old_unsafe;
         self.current_return_type = old_return_type;
+        self.active_type_params = old_active;
     }
 
     fn check_block(&mut self, block: &Block) -> Type {
@@ -344,7 +725,7 @@ impl SemanticAnalyzer {
 
                 let final_type = match (declared_type, init_type) {
                     (Some(expected), Some(actual)) => {
-                        if !actual.can_coerce_to(&expected) {
+                        if !self.can_assign(&actual, &expected) {
                             self.errors.push(SemanticError::TypeMismatch {
                                 expected: expected.clone(),
                                 found: actual,
@@ -376,7 +757,7 @@ impl SemanticAnalyzer {
 
                 let final_type = match declared_type {
                     Some(expected) => {
-                        if !actual.can_coerce_to(&expected) {
+                        if !self.can_assign(&actual, &expected) {
                             self.errors.push(SemanticError::TypeMismatch {
                                 expected: expected.clone(),
                                 found: actual,
@@ -399,7 +780,7 @@ impl SemanticAnalyzer {
                 let actual = expr.as_ref().map_or(Type::Unit, |e| self.check_expr(e));
 
                 if let Some(expected) = &self.current_return_type {
-                    if !actual.can_coerce_to(expected) {
+                    if !self.can_assign(&actual, expected) {
                         self.errors.push(SemanticError::TypeMismatch {
                             expected: expected.clone(),
                             found: actual,
@@ -674,7 +1055,7 @@ impl SemanticAnalyzer {
                 let target_ty = self.check_expr(target);
                 let value_ty = self.check_expr(value);
 
-                if !value_ty.can_coerce_to(&target_ty) {
+                if !self.can_assign(&value_ty, &target_ty) {
                     self.errors.push(SemanticError::TypeMismatch {
                         expected: target_ty,
                         found: value_ty,
@@ -737,7 +1118,9 @@ impl SemanticAnalyzer {
                 if let ExprKind::MemberAccess { object, member } = &callee.kind {
                     let obj_ty = self.check_expr(object);
                     let type_name = match &obj_ty {
-                        Type::Struct { name, .. } | Type::Enum { name, .. } => Some(name.clone()),
+                        Type::Struct { name, .. }
+                        | Type::Enum { name, .. }
+                        | Type::Trait { name } => Some(name.clone()),
                         _ => None,
                     };
                     if let Some(type_name) = type_name {
@@ -767,7 +1150,7 @@ impl SemanticAnalyzer {
                             }
                             for (arg, param_ty) in args.iter().zip(params.iter()) {
                                 let arg_ty = self.check_expr(arg);
-                                if !arg_ty.can_coerce_to(param_ty) {
+                                if !self.can_assign(&arg_ty, param_ty) {
                                     self.errors.push(SemanticError::TypeMismatch {
                                         expected: param_ty.clone(),
                                         found: arg_ty,
@@ -799,7 +1182,7 @@ impl SemanticAnalyzer {
                                 }
                                 for (arg, param_ty) in args.iter().zip(payload.iter()) {
                                     let arg_ty = self.check_expr(arg);
-                                    if !arg_ty.can_coerce_to(param_ty) {
+                                    if !self.can_assign(&arg_ty, param_ty) {
                                         self.errors.push(SemanticError::TypeMismatch {
                                             expected: param_ty.clone(),
                                             found: arg_ty,
@@ -840,7 +1223,7 @@ impl SemanticAnalyzer {
 
                         for (arg, param_ty) in args.iter().zip(params.iter()) {
                             let arg_ty = self.check_expr(arg);
-                            if !arg_ty.can_coerce_to(param_ty) {
+                            if !self.can_assign(&arg_ty, param_ty) {
                                 self.errors.push(SemanticError::TypeMismatch {
                                     expected: param_ty.clone(),
                                     found: arg_ty,
@@ -922,7 +1305,7 @@ impl SemanticAnalyzer {
                     let elem_ty = self.check_expr(first);
                     for elem in &elements[1..] {
                         let ty = self.check_expr(elem);
-                        if !ty.can_coerce_to(&elem_ty) {
+                        if !self.can_assign(&ty, &elem_ty) {
                             self.errors.push(SemanticError::TypeMismatch {
                                 expected: elem_ty.clone(),
                                 found: ty,
@@ -972,7 +1355,7 @@ impl SemanticAnalyzer {
                         let value_ty = self.check_expr(value);
                         match declared.iter().find(|(n, _)| n == &field_name.name) {
                             Some((_, field_ty)) => {
-                                if !value_ty.can_coerce_to(field_ty) {
+                                if !self.can_assign(&value_ty, field_ty) {
                                     self.errors.push(SemanticError::TypeMismatch {
                                         expected: field_ty.clone(),
                                         found: value_ty,
@@ -1019,7 +1402,8 @@ impl SemanticAnalyzer {
                 let then_ty = self.check_block(then_branch);
                 if let Some(else_expr) = else_branch {
                     let else_ty = self.check_expr(else_expr);
-                    if !else_ty.can_coerce_to(&then_ty) && !then_ty.can_coerce_to(&else_ty) {
+                    if !self.can_assign(&else_ty, &then_ty) && !self.can_assign(&then_ty, &else_ty)
+                    {
                         self.errors.push(SemanticError::TypeMismatch {
                             expected: then_ty.clone(),
                             found: else_ty,
@@ -1038,7 +1422,7 @@ impl SemanticAnalyzer {
                     let arm_body_ty = self.check_expr(&arm.body);
                     if idx == 0 {
                         return_type = arm_body_ty;
-                    } else if !arm_body_ty.can_coerce_to(&return_type) {
+                    } else if !self.can_assign(&arm_body_ty, &return_type) {
                         self.errors.push(SemanticError::TypeMismatch {
                             expected: return_type.clone(),
                             found: arm_body_ty,
@@ -1093,7 +1477,7 @@ impl SemanticAnalyzer {
             ExprKind::Return(ret_expr) => {
                 let actual = ret_expr.as_ref().map_or(Type::Unit, |e| self.check_expr(e));
                 if let Some(expected) = &self.current_return_type {
-                    if !actual.can_coerce_to(expected) {
+                    if !self.can_assign(&actual, expected) {
                         let span = ret_expr.as_ref().map_or(expr.span, |e| e.span);
                         self.errors.push(SemanticError::TypeMismatch {
                             expected: expected.clone(),
@@ -1186,7 +1570,7 @@ impl SemanticAnalyzer {
                             found: 0,
                             span,
                         });
-                    } else if !left_ty.can_coerce_to(&params[0]) {
+                    } else if !self.can_assign(&left_ty, &params[0]) {
                         self.errors.push(SemanticError::TypeMismatch {
                             expected: params[0].clone(),
                             found: left_ty,
@@ -1197,7 +1581,7 @@ impl SemanticAnalyzer {
                     // Check remaining args
                     for (arg, param_ty) in args.iter().zip(params[1..].iter()) {
                         let arg_ty = self.check_expr(arg);
-                        if !arg_ty.can_coerce_to(param_ty) {
+                        if !self.can_assign(&arg_ty, param_ty) {
                             self.errors.push(SemanticError::TypeMismatch {
                                 expected: param_ty.clone(),
                                 found: arg_ty,
@@ -1220,7 +1604,7 @@ impl SemanticAnalyzer {
                     ..
                 } => {
                     if let Some(first_param) = params.first() {
-                        if !left_ty.can_coerce_to(first_param) {
+                        if !self.can_assign(&left_ty, first_param) {
                             self.errors.push(SemanticError::TypeMismatch {
                                 expected: first_param.clone(),
                                 found: left_ty,
@@ -1246,7 +1630,7 @@ impl SemanticAnalyzer {
                     Literal::Bool(_) => Type::Bool,
                     Literal::Nil => Type::Optional(Box::new(Type::Unknown)),
                 };
-                if !lit_ty.can_coerce_to(expected_ty) {
+                if !self.can_assign(&lit_ty, expected_ty) {
                     self.errors.push(SemanticError::TypeMismatch {
                         expected: expected_ty.clone(),
                         found: lit_ty,
@@ -1326,6 +1710,59 @@ fn impl_target_name(ty: &aurora_ast::TypeExpr) -> Option<String> {
         TypeExprKind::Named(ident) => Some(ident.name.clone()),
         TypeExprKind::Generic { name, .. } => Some(name.name.clone()),
         _ => None,
+    }
+}
+
+/// Collects the names of declared generic parameters in source order.
+fn type_param_names(params: &[TypeParam]) -> Vec<String> {
+    params.iter().map(|param| param.name.name.clone()).collect()
+}
+
+/// Substitutes generic parameters inside a field/variant type expression.
+fn substitute_ast(ty: &TypeExpr, subst: &HashMap<String, Type>) -> Type {
+    match &ty.kind {
+        TypeExprKind::Named(id) => subst
+            .get(&id.name)
+            .cloned()
+            .unwrap_or_else(|| Type::from_ast(ty)),
+        TypeExprKind::Generic { name, args } => {
+            let resolved: Vec<Type> = args.iter().map(|arg| substitute_ast(arg, subst)).collect();
+            match name.name.as_str() {
+                "Option" if resolved.len() == 1 => Type::Optional(Box::new(resolved[0].clone())),
+                "Array" if resolved.len() == 1 => Type::Array {
+                    element: Box::new(resolved[0].clone()),
+                    size: None,
+                },
+                // Nested user generics are erased to keep resolution finite
+                // for recursive definitions.
+                _ => Type::Unknown,
+            }
+        }
+        TypeExprKind::Optional(inner) => Type::Optional(Box::new(substitute_ast(inner, subst))),
+        TypeExprKind::Array { element, size } => Type::Array {
+            element: Box::new(substitute_ast(element, subst)),
+            size: *size,
+        },
+        TypeExprKind::Tuple(types) => {
+            Type::Tuple(types.iter().map(|ty| substitute_ast(ty, subst)).collect())
+        }
+        TypeExprKind::Pointer { inner, is_mutable } => Type::Pointer {
+            inner: Box::new(substitute_ast(inner, subst)),
+            is_mutable: *is_mutable,
+        },
+        TypeExprKind::Reference { inner, is_mutable } => Type::Reference {
+            inner: Box::new(substitute_ast(inner, subst)),
+            is_mutable: *is_mutable,
+        },
+        TypeExprKind::Function {
+            params,
+            return_type,
+        } => Type::Function {
+            params: params.iter().map(|ty| substitute_ast(ty, subst)).collect(),
+            return_type: Box::new(substitute_ast(return_type, subst)),
+            is_unsafe: false,
+        },
+        TypeExprKind::Unit => Type::Unit,
     }
 }
 

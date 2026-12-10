@@ -23,7 +23,7 @@ Aurora; modern, okunabilir ve ekspresif bir söz dizimini C/Rust düzeyinde sıf
 * **Çift Modlu Bellek Mimarisi**:
   * *High-level Safe*: GC duraksaması olmadan otomatik güvenli bellek (RAII & Statik Yaşam Süresi).
   * *Low-level System*: Doğrudan ham işaretçiler (`*const T`, `*mut T`), manuel tahsis ve C FFI.
-* **Gelişmiş Tip Sistemi**: Güçlü statik tipleme, yerel tip çıkarımı, null güvenliği (`Option<T>`), pattern matching.
+* **Gelişmiş Tip Sistemi**: Güçlü statik tipleme, yerel tip çıkarımı, jenerikler (`struct Box<T>`, `fn id<T>(x: T)`), trait'ler ve dinamik trait dispatch'i (`impl Trait for Type`), null güvenliği (`Option<T>`), pattern matching.
 * **Kapsamlı Standart Kütüphane**: `math`, `str`, `array`, `map`, `set`, `io`, `time`, `channel`, `ptr`, `bit` ve `cpu` modülleri (`math::sqrt`, `str::upper`, `map::set`, `channel::send`).
 * **Düşük Seviyeli Sistem Erişimi**: `unsafe` blokları, ham işaretçiler (`*const T`, `*mut T`), `alloc`/`free`/`realloc`, `extern "C"` ile C ABI FFI, ve bit düzeyinde işlemler (`bit::count_ones`, `bit::rotl`).
 * **Native AOT (LLVM)**: Aurora IR'yi LLVM IR'ye indirgeyip `clang` ile platforma özgü makine kodu üretir (`aurora aot`). `-O0..-O3`, `--lto` ve `--target <triple>` desteklenir. AOT backend'i çekirdek dil, sayılar, diziler, işaretçiler/FFI ve senkron standart kütüphane alt kümesini kapsar; `map`, `set` ve `channel` gibi dinamik yapılar VM üzerinde çalışmaya devam eder.

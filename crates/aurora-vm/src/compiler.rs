@@ -6,7 +6,7 @@ use aurora_ast::ast::{
     AssignOp, BinaryOp, Block, Expr, ExprKind, FunctionDecl, Ident, ItemKind, Literal, Pattern,
     PatternKind, Program, Stmt, StmtKind, TypeExpr, TypeExprKind, UnaryOp,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use thiserror::Error;
 
@@ -58,6 +58,8 @@ enum EnumVariantShape {
 struct ProgramTypes {
     structs: HashMap<String, Vec<String>>,
     enums: HashMap<String, HashMap<String, EnumVariantShape>>,
+    /// Default method bodies supplied by traits, keyed by trait then method.
+    trait_defaults: HashMap<String, HashMap<String, FunctionDecl>>,
 }
 
 impl ProgramTypes {
@@ -91,6 +93,17 @@ impl ProgramTypes {
                         })
                         .collect();
                     types.enums.insert(decl.name.name.clone(), variants);
+                }
+                ItemKind::Trait(decl) => {
+                    let defaults = decl
+                        .methods
+                        .iter()
+                        .filter(|method| method.has_body)
+                        .map(|method| (method.name.name.clone(), method.clone()))
+                        .collect();
+                    types
+                        .trait_defaults
+                        .insert(decl.name.name.clone(), defaults);
                 }
                 _ => {}
             }
@@ -1176,6 +1189,12 @@ impl BytecodeCompiler {
                             "impl blocks require a named target type".into(),
                         )
                     })?;
+                    let provided: HashSet<String> = impl_decl
+                        .methods
+                        .iter()
+                        .map(|method| method.name.name.clone())
+                        .collect();
+
                     for method in &impl_decl.methods {
                         let compiled = Self::compile_method(method, &type_name, &types)?;
                         let f_const =
@@ -1184,6 +1203,26 @@ impl BytecodeCompiler {
                         let name_const = script_compiler.add_constant(Value::from(method_name))?;
                         script_compiler.emit_op(OpCode::Constant(f_const), line);
                         script_compiler.emit_op(OpCode::DefineGlobal(name_const), line);
+                    }
+
+                    // Compile trait default implementations that the impl
+                    // block did not override, under the concrete target type.
+                    if let Some(trait_ident) = &impl_decl.trait_name {
+                        if let Some(defaults) = types.trait_defaults.get(&trait_ident.name) {
+                            for (name, method) in defaults {
+                                if provided.contains(name) {
+                                    continue;
+                                }
+                                let compiled = Self::compile_method(method, &type_name, &types)?;
+                                let f_const = script_compiler
+                                    .add_constant(Value::Function(Rc::new(compiled)))?;
+                                let method_name = format!("{type_name}::{name}");
+                                let name_const =
+                                    script_compiler.add_constant(Value::from(method_name))?;
+                                script_compiler.emit_op(OpCode::Constant(f_const), line);
+                                script_compiler.emit_op(OpCode::DefineGlobal(name_const), line);
+                            }
+                        }
                     }
                 }
                 _ => {}

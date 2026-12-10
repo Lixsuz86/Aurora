@@ -60,6 +60,11 @@ pub enum Type {
         name: String,
         variants: Vec<(String, Vec<Type>)>,
     },
+    /// A trait object / trait-typed value. The concrete implementation is
+    /// resolved dynamically by the runtime.
+    Trait {
+        name: String,
+    },
     Function {
         params: Vec<Type>,
         return_type: Box<Type>,
@@ -157,6 +162,55 @@ impl Type {
         {
             if src_elem.can_coerce_to(tgt_elem) && (tgt_size.is_none() || *tgt_size == *src_size) {
                 return true;
+            }
+        }
+
+        // Structs with the same name are compatible when every field is
+        // compatible. This allows partially inferred generic instantiations
+        // (whose unresolved parameters are `Unknown`).
+        if let (
+            Self::Struct {
+                name: src_name,
+                fields: src_fields,
+            },
+            Self::Struct {
+                name: tgt_name,
+                fields: tgt_fields,
+            },
+        ) = (self, target)
+        {
+            if src_name == tgt_name && src_fields.len() == tgt_fields.len() {
+                return src_fields
+                    .iter()
+                    .zip(tgt_fields.iter())
+                    .all(|((_, src), (_, tgt))| src.can_coerce_to(tgt));
+            }
+        }
+
+        // Enums with the same name are compatible when their variants match
+        // name-wise and every payload type is compatible.
+        if let (
+            Self::Enum {
+                name: src_name,
+                variants: src_variants,
+            },
+            Self::Enum {
+                name: tgt_name,
+                variants: tgt_variants,
+            },
+        ) = (self, target)
+        {
+            if src_name == tgt_name && src_variants.len() == tgt_variants.len() {
+                return src_variants.iter().zip(tgt_variants.iter()).all(
+                    |((src_variant, src_payload), (tgt_variant, tgt_payload))| {
+                        src_variant == tgt_variant
+                            && src_payload.len() == tgt_payload.len()
+                            && src_payload
+                                .iter()
+                                .zip(tgt_payload.iter())
+                                .all(|(src, tgt)| src.can_coerce_to(tgt))
+                    },
+                );
             }
         }
 
@@ -301,7 +355,9 @@ impl fmt::Display for Type {
                 }
                 write!(f, ")")
             }
-            Self::Struct { name, .. } | Self::Enum { name, .. } => write!(f, "{name}"),
+            Self::Struct { name, .. } | Self::Enum { name, .. } | Self::Trait { name } => {
+                write!(f, "{name}")
+            }
             Self::Function {
                 params,
                 return_type,

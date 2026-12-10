@@ -5,7 +5,7 @@ use aurora_ast::{
     AssignOp, BinaryOp, Block, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, ExternBlock,
     ExternFunction, FunctionDecl, Ident, ImplDecl, Item, ItemKind, Literal, MatchArm, Param,
     Pattern, PatternKind, Program, Span, Stmt, StmtKind, StructDecl, StructField, TraitDecl,
-    TypeAliasDecl, TypeExpr, TypeExprKind, UnaryOp, UseDecl,
+    TypeAliasDecl, TypeExpr, TypeExprKind, TypeParam, UnaryOp, UseDecl,
 };
 use aurora_lexer::{Token, TokenKind};
 
@@ -227,8 +227,23 @@ impl Parser {
         is_unsafe: bool,
         is_async: bool,
     ) -> Result<FunctionDecl, ParseError> {
+        self.parse_function_decl_inner(is_pub, is_unsafe, is_async, false)
+    }
+
+    /// Parses a function declaration. When `allow_signature_only` is set (as
+    /// inside trait bodies), a trailing `;` instead of a block declares a
+    /// required method without a default implementation.
+    #[allow(clippy::fn_params_excessive_bools)] // Mirrors the independent function modifiers.
+    fn parse_function_decl_inner(
+        &mut self,
+        is_pub: bool,
+        is_unsafe: bool,
+        is_async: bool,
+        allow_signature_only: bool,
+    ) -> Result<FunctionDecl, ParseError> {
         self.consume(&TokenKind::Fn, "expected 'fn'")?;
         let name = self.parse_ident()?;
+        let type_params = self.parse_type_params()?;
 
         self.consume(&TokenKind::OpenParen, "expected '(' after function name")?;
         let mut params = Vec::new();
@@ -285,22 +300,78 @@ impl Parser {
             None
         };
 
-        let body = self.parse_block()?;
+        let (body, has_body) = if allow_signature_only && self.check(&TokenKind::Semicolon) {
+            let semi = self.advance();
+            (Block::new(Vec::new(), semi.span), false)
+        } else {
+            (self.parse_block()?, true)
+        };
 
         Ok(FunctionDecl {
             name,
+            type_params,
             params,
             return_type,
             body,
             is_unsafe,
             is_pub,
             is_async,
+            has_body,
         })
+    }
+
+    /// Parses an optional `<T, U: Bound + Other>` type parameter list.
+    fn parse_type_params(&mut self) -> Result<Vec<TypeParam>, ParseError> {
+        if !self.match_token(&TokenKind::Lt) {
+            return Ok(Vec::new());
+        }
+
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Shr) && !self.is_at_end() {
+            let name = self.parse_ident()?;
+            let mut bounds = Vec::new();
+            let mut end_span = name.span;
+            if self.match_token(&TokenKind::Colon) {
+                loop {
+                    let bound = self.parse_ident()?;
+                    end_span = bound.span;
+                    bounds.push(bound);
+                    if !self.match_token(&TokenKind::Plus) {
+                        break;
+                    }
+                }
+            }
+            params.push(TypeParam {
+                span: name.span.merge(end_span),
+                name,
+                bounds,
+            });
+            if !self.match_token(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.consume_generic_close("expected '>' closing type parameters")?;
+        Ok(params)
+    }
+
+    /// Consumes a closing `>` for generic arguments, splitting a `>>` token so
+    /// nested generics such as `Box<Box<T>>` parse correctly.
+    fn consume_generic_close(&mut self, message: &str) -> Result<Token, ParseError> {
+        if self.check(&TokenKind::Shr) {
+            // A `>>` token closes two nested generic argument lists. Consume
+            // the first `>` by rewriting the token in place; the outer parse
+            // level will consume the remaining `>`.
+            let span = self.tokens[self.position].span;
+            self.tokens[self.position].kind = TokenKind::Gt;
+            return Ok(Token::new(TokenKind::Gt, span));
+        }
+        self.consume(&TokenKind::Gt, message)
     }
 
     fn parse_struct_decl(&mut self, is_pub: bool) -> Result<StructDecl, ParseError> {
         self.consume(&TokenKind::Struct, "expected 'struct'")?;
         let name = self.parse_ident()?;
+        let type_params = self.parse_type_params()?;
 
         self.consume(&TokenKind::OpenBrace, "expected '{' after struct name")?;
         let mut fields = Vec::new();
@@ -324,6 +395,7 @@ impl Parser {
 
         Ok(StructDecl {
             name,
+            type_params,
             fields,
             is_pub,
         })
@@ -332,6 +404,7 @@ impl Parser {
     fn parse_enum_decl(&mut self, is_pub: bool) -> Result<EnumDecl, ParseError> {
         self.consume(&TokenKind::Enum, "expected 'enum'")?;
         let name = self.parse_ident()?;
+        let type_params = self.parse_type_params()?;
 
         self.consume(&TokenKind::OpenBrace, "expected '{' after enum name")?;
         let mut variants = Vec::new();
@@ -388,6 +461,7 @@ impl Parser {
 
         Ok(EnumDecl {
             name,
+            type_params,
             variants,
             is_pub,
         })
@@ -396,6 +470,7 @@ impl Parser {
     fn parse_trait_decl(&mut self, is_pub: bool) -> Result<TraitDecl, ParseError> {
         self.consume(&TokenKind::Trait, "expected 'trait'")?;
         let name = self.parse_ident()?;
+        let type_params = self.parse_type_params()?;
 
         self.consume(&TokenKind::OpenBrace, "expected '{' after trait name")?;
         let mut methods = Vec::new();
@@ -403,13 +478,14 @@ impl Parser {
             let m_pub = self.match_token(&TokenKind::Pub);
             let m_unsafe = self.match_token(&TokenKind::Unsafe);
             let m_async = self.match_token(&TokenKind::Async);
-            let method = self.parse_function_decl(m_pub, m_unsafe, m_async)?;
+            let method = self.parse_function_decl_inner(m_pub, m_unsafe, m_async, true)?;
             methods.push(method);
         }
         self.consume(&TokenKind::CloseBrace, "expected '}' closing trait body")?;
 
         Ok(TraitDecl {
             name,
+            type_params,
             methods,
             is_pub,
         })
@@ -417,14 +493,20 @@ impl Parser {
 
     fn parse_impl_decl(&mut self) -> Result<ImplDecl, ParseError> {
         self.consume(&TokenKind::Impl, "expected 'impl'")?;
+        let type_params = self.parse_type_params()?;
         let first_type = self.parse_type_expr()?;
 
         let (trait_name, target_type) = if self.match_token(&TokenKind::For) {
-            let TypeExprKind::Named(trait_ident) = first_type.kind else {
-                return Err(ParseError::Custom {
-                    message: "Trait name in impl block must be an identifier".into(),
-                    span: first_type.span,
-                });
+            let trait_span = first_type.span;
+            let trait_ident = match first_type.kind {
+                TypeExprKind::Named(trait_ident) => trait_ident,
+                TypeExprKind::Generic { name, .. } => name,
+                _ => {
+                    return Err(ParseError::Custom {
+                        message: "Trait name in impl block must be an identifier".into(),
+                        span: trait_span,
+                    });
+                }
             };
             let actual_target = self.parse_type_expr()?;
             (Some(trait_ident), actual_target)
@@ -445,6 +527,7 @@ impl Parser {
         self.consume(&TokenKind::CloseBrace, "expected '}' closing impl body")?;
 
         Ok(ImplDecl {
+            type_params,
             trait_name,
             target_type,
             methods,
@@ -752,13 +835,16 @@ impl Parser {
             // Check for generics: Vec<T>
             if self.match_token(&TokenKind::Lt) {
                 let mut args = Vec::new();
-                while !self.check(&TokenKind::Gt) && !self.is_at_end() {
+                while !self.check(&TokenKind::Gt)
+                    && !self.check(&TokenKind::Shr)
+                    && !self.is_at_end()
+                {
                     args.push(self.parse_type_expr()?);
                     if !self.match_token(&TokenKind::Comma) {
                         break;
                     }
                 }
-                let close = self.consume(&TokenKind::Gt, "expected '>' closing generic args")?;
+                let close = self.consume_generic_close("expected '>' closing generic args")?;
                 TypeExpr::new(
                     TypeExprKind::Generic { name: id, args },
                     start.merge(close.span),

@@ -377,16 +377,32 @@ impl Stmt {
     }
 }
 
+/// A generic type parameter, optionally constrained by one or more traits.
+///
+/// ```text
+/// struct Pair<T, U: Ord + Display> { first: T, second: U }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeParam {
+    pub name: Ident,
+    pub bounds: Vec<Ident>,
+    pub span: Span,
+}
+
 /// Function definition declaration.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // AST flags are independent syntax markers.
 pub struct FunctionDecl {
     pub name: Ident,
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub body: Block,
     pub is_unsafe: bool,
     pub is_pub: bool,
     pub is_async: bool,
+    /// `false` for signature-only methods declared inside a trait.
+    pub has_body: bool,
 }
 
 /// Struct field definition.
@@ -402,6 +418,7 @@ pub struct StructField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
     pub name: Ident,
+    pub type_params: Vec<TypeParam>,
     pub fields: Vec<StructField>,
     pub is_pub: bool,
 }
@@ -425,6 +442,7 @@ pub struct EnumVariant {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
     pub name: Ident,
+    pub type_params: Vec<TypeParam>,
     pub variants: Vec<EnumVariant>,
     pub is_pub: bool,
 }
@@ -433,6 +451,7 @@ pub struct EnumDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitDecl {
     pub name: Ident,
+    pub type_params: Vec<TypeParam>,
     pub methods: Vec<FunctionDecl>,
     pub is_pub: bool,
 }
@@ -440,6 +459,7 @@ pub struct TraitDecl {
 /// Implementation block (`impl Trait for Type` or `impl Type`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl {
+    pub type_params: Vec<TypeParam>,
     pub trait_name: Option<Ident>,
     pub target_type: TypeExpr,
     pub methods: Vec<FunctionDecl>,
