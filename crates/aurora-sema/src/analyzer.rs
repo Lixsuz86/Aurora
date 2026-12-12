@@ -5,7 +5,8 @@ use crate::symbol::{Symbol, SymbolKind, SymbolTable};
 use crate::types::Type;
 use aurora_ast::{
     BinaryOp, Block, EnumVariantKind, Expr, ExprKind, FunctionDecl, Item, ItemKind, Literal,
-    MatchArm, Pattern, Program, Stmt, StmtKind, TypeExpr, TypeExprKind, TypeParam, UnaryOp,
+    MatchArm, Pattern, PatternKind, Program, Stmt, StmtKind, TypeExpr, TypeExprKind, TypeParam,
+    UnaryOp,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -821,6 +822,18 @@ impl SemanticAnalyzer {
                 }
             }
             ExprKind::Path(path) => {
+                // Unit enum variants (`Shape.Empty`) and enum constructors
+                // (`Shape.Circle`) are not variables.
+                if path.len() >= 2 {
+                    if let Some(variants) = self.enum_defs.get(&path[0].name) {
+                        if variants.iter().any(|(name, _)| name == &path[1].name) {
+                            return Type::Enum {
+                                name: path[0].name.clone(),
+                                variants: variants.clone(),
+                            };
+                        }
+                    }
+                }
                 if let Some(first) = path.first() {
                     if let Some(sym) = self.symbol_table.lookup(&first.name) {
                         sym.ty.clone()
@@ -1015,13 +1028,28 @@ impl SemanticAnalyzer {
                             }
                         }
                     }
-                    UnaryOp::AddressOf => Type::Reference {
+                    UnaryOp::AddressOfMut => {
+                        if let ExprKind::Variable(ident) = &operand.kind {
+                            if let Some(sym) = self.symbol_table.lookup(&ident.name) {
+                                if !sym.is_mutable {
+                                    self.errors.push(SemanticError::Custom {
+                                        message: format!(
+                                            "cannot take a mutable reference to immutable variable '{}'",
+                                            ident.name
+                                        ),
+                                        span: ident.span,
+                                    });
+                                }
+                            }
+                        }
+                        Type::Pointer {
+                            inner: Box::new(op_ty),
+                            is_mutable: true,
+                        }
+                    }
+                    UnaryOp::AddressOf => Type::Pointer {
                         inner: Box::new(op_ty),
                         is_mutable: false,
-                    },
-                    UnaryOp::AddressOfMut => Type::Reference {
-                        inner: Box::new(op_ty),
-                        is_mutable: true,
                     },
                 }
             }
@@ -1052,6 +1080,32 @@ impl SemanticAnalyzer {
                     }
                 }
 
+                // Writing through an immutable raw pointer is rejected.
+                if let ExprKind::Index {
+                    target: indexed, ..
+                } = &target.kind
+                {
+                    if let ExprKind::Variable(ident) = &indexed.kind {
+                        if let Some(sym) = self.symbol_table.lookup(&ident.name) {
+                            if matches!(
+                                &sym.ty,
+                                Type::Pointer {
+                                    is_mutable: false,
+                                    ..
+                                }
+                            ) {
+                                self.errors.push(SemanticError::Custom {
+                                    message: format!(
+                                        "cannot write through immutable pointer '{}'",
+                                        ident.name
+                                    ),
+                                    span: target.span,
+                                });
+                            }
+                        }
+                    }
+                }
+
                 let target_ty = self.check_expr(target);
                 let value_ty = self.check_expr(value);
 
@@ -1065,11 +1119,37 @@ impl SemanticAnalyzer {
                 Type::Unit
             }
             ExprKind::Call { callee, args } => {
+                // `mem.*` intrinsics are provided by the runtime.
+                if let Some((op, type_args)) = mem_call_parts(callee) {
+                    for arg in args {
+                        self.check_expr(&arg.value);
+                    }
+                    return if op == "alloc" {
+                        let inner = type_args
+                            .first()
+                            .map_or(Type::Unknown, |ty| self.resolve_type(ty));
+                        Type::Pointer {
+                            inner: Box::new(inner),
+                            is_mutable: true,
+                        }
+                    } else {
+                        Type::Unit
+                    };
+                }
+
+                // Runtime namespaces use a dot: `math.sqrt`, `cpu.arch`.
+                if namespace_call_parts(callee).is_some() {
+                    for arg in args {
+                        self.check_expr(&arg.value);
+                    }
+                    return Type::Unknown;
+                }
+
                 // Built-in print/println/assert are special forms
                 if let ExprKind::Variable(ident) = &callee.kind {
                     if ident.name == "println" || ident.name == "print" {
                         for arg in args {
-                            self.check_expr(arg);
+                            self.check_expr(&arg.value);
                         }
                         return Type::Unit;
                     }
@@ -1082,7 +1162,7 @@ impl SemanticAnalyzer {
                             });
                         }
                         for arg in args {
-                            self.check_expr(arg);
+                            self.check_expr(&arg.value);
                         }
                         return Type::Unit;
                     }
@@ -1095,7 +1175,7 @@ impl SemanticAnalyzer {
                             });
                         }
                         for arg in args {
-                            self.check_expr(arg);
+                            self.check_expr(&arg.value);
                         }
                         return Type::Unit;
                     }
@@ -1108,7 +1188,7 @@ impl SemanticAnalyzer {
                             });
                         }
                         for arg in args {
-                            self.check_expr(arg);
+                            self.check_expr(&arg.value);
                         }
                         return Type::I64;
                     }
@@ -1149,7 +1229,7 @@ impl SemanticAnalyzer {
                                 });
                             }
                             for (arg, param_ty) in args.iter().zip(params.iter()) {
-                                let arg_ty = self.check_expr(arg);
+                                let arg_ty = self.check_expr(&arg.value);
                                 if !self.can_assign(&arg_ty, param_ty) {
                                     self.errors.push(SemanticError::TypeMismatch {
                                         expected: param_ty.clone(),
@@ -1181,7 +1261,7 @@ impl SemanticAnalyzer {
                                     });
                                 }
                                 for (arg, param_ty) in args.iter().zip(payload.iter()) {
-                                    let arg_ty = self.check_expr(arg);
+                                    let arg_ty = self.check_expr(&arg.value);
                                     if !self.can_assign(&arg_ty, param_ty) {
                                         self.errors.push(SemanticError::TypeMismatch {
                                             expected: param_ty.clone(),
@@ -1222,7 +1302,7 @@ impl SemanticAnalyzer {
                         }
 
                         for (arg, param_ty) in args.iter().zip(params.iter()) {
-                            let arg_ty = self.check_expr(arg);
+                            let arg_ty = self.check_expr(&arg.value);
                             if !self.can_assign(&arg_ty, param_ty) {
                                 self.errors.push(SemanticError::TypeMismatch {
                                     expected: param_ty.clone(),
@@ -1237,7 +1317,7 @@ impl SemanticAnalyzer {
                         // Still visit the arguments so undefined variables and
                         // nested type errors are reported for dynamic calls.
                         for arg in args {
-                            self.check_expr(arg);
+                            self.check_expr(&arg.value);
                         }
                         Type::Unknown
                     }
@@ -1250,7 +1330,25 @@ impl SemanticAnalyzer {
                     }
                 }
             }
+            ExprKind::TypeApply { callee, .. } => self.check_expr(callee),
             ExprKind::MemberAccess { object, member } => {
+                // Unit enum variants are written `Shape.Empty` and behave like
+                // a value of the enum type.
+                if let ExprKind::Variable(ident) = &object.kind {
+                    if let Some(variants) = self.enum_defs.get(&ident.name) {
+                        if let Some((_, payload)) =
+                            variants.iter().find(|(name, _)| name == &member.name)
+                        {
+                            if payload.is_empty() {
+                                return Type::Enum {
+                                    name: ident.name.clone(),
+                                    variants: variants.clone(),
+                                };
+                            }
+                        }
+                    }
+                }
+
                 let obj_ty = self.check_expr(object);
                 match &obj_ty {
                     Type::Struct { name, fields } => {
@@ -1290,6 +1388,15 @@ impl SemanticAnalyzer {
 
                 match target_ty {
                     Type::Array { element, .. } => *element,
+                    Type::Pointer { inner, .. } | Type::Reference { inner, .. } => {
+                        if self.unsafe_depth == 0 {
+                            self.errors.push(SemanticError::UnsafeRequired {
+                                operation: "pointer indexing".into(),
+                                span: target.span,
+                            });
+                        }
+                        *inner
+                    }
                     Type::String => Type::Char,
                     _ => {
                         self.errors.push(SemanticError::CannotIndex {
@@ -1444,20 +1551,28 @@ impl SemanticAnalyzer {
                 self.check_block(body);
                 Type::Unit
             }
-            ExprKind::For { var, iter, body } => {
+            ExprKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
                 let iter_ty = self.check_expr(iter);
                 let elem_ty = match iter_ty {
                     Type::Array { element, .. } => *element,
-                    _ => Type::Unknown,
+                    _ => Type::I64,
                 };
 
                 self.symbol_table.enter_scope();
-                self.symbol_table.insert(Symbol::new_var(
-                    var.name.clone(),
-                    elem_ty,
-                    false,
-                    var.span,
-                ));
+                if let PatternKind::Variable(var) = &pattern.kind {
+                    self.symbol_table.insert(Symbol::new_var(
+                        var.name.clone(),
+                        elem_ty,
+                        false,
+                        var.span,
+                    ));
+                } else {
+                    self.bind_pattern_variables(pattern);
+                }
                 self.check_block(body);
                 self.symbol_table.exit_scope();
 
@@ -1535,7 +1650,7 @@ impl SemanticAnalyzer {
                 self.check_expr(expr);
                 Type::from_ast(target_type)
             }
-            ExprKind::UnsafeBlock(block) => {
+            ExprKind::RawBlock(block) => {
                 self.unsafe_depth += 1;
                 let ty = self.check_block(block);
                 self.unsafe_depth -= 1;
@@ -1580,7 +1695,7 @@ impl SemanticAnalyzer {
 
                     // Check remaining args
                     for (arg, param_ty) in args.iter().zip(params[1..].iter()) {
-                        let arg_ty = self.check_expr(arg);
+                        let arg_ty = self.check_expr(&arg.value);
                         if !self.can_assign(&arg_ty, param_ty) {
                             self.errors.push(SemanticError::TypeMismatch {
                                 expected: param_ty.clone(),
@@ -1700,6 +1815,39 @@ impl SemanticAnalyzer {
             | aurora_ast::PatternKind::Literal(_)
             | aurora_ast::PatternKind::Path(_) => {}
         }
+    }
+}
+
+/// Recognises calls into runtime namespaces such as `math.sqrt`.
+fn namespace_call_parts(callee: &Expr) -> Option<(&str, &str)> {
+    const NAMESPACES: &[&str] = &[
+        "math", "str", "array", "map", "set", "channel", "time", "cpu", "bit", "ptr", "io",
+    ];
+    let ExprKind::MemberAccess { object, member } = &callee.kind else {
+        return None;
+    };
+    let ExprKind::Variable(ns) = &object.kind else {
+        return None;
+    };
+    if NAMESPACES.contains(&ns.name.as_str()) {
+        Some((ns.name.as_str(), member.name.as_str()))
+    } else {
+        None
+    }
+}
+
+/// Recognises `mem.<op>` and `mem.<op>::<T>` call targets.
+fn mem_call_parts(callee: &Expr) -> Option<(&str, &[aurora_ast::TypeExpr])> {
+    match &callee.kind {
+        ExprKind::MemberAccess { object, member } => match &object.kind {
+            ExprKind::Variable(id) if id.name == "mem" => Some((member.name.as_str(), &[])),
+            _ => None,
+        },
+        ExprKind::TypeApply { callee, type_args } => {
+            let (op, _) = mem_call_parts(callee)?;
+            Some((op, type_args))
+        }
+        _ => None,
     }
 }
 
@@ -1829,8 +1977,8 @@ mod tests {
     #[test]
     fn test_typecheck_unsafe_context_required() {
         let code = r"
-            fn illegal_deref(ptr: *const i32) -> i32 {
-                return *ptr;
+            def illegal_deref(ptr: Ptr<i32>) -> i32 {
+                ptr[0]
             }
         ";
         let mut lexer = Lexer::new(code);
@@ -1848,11 +1996,9 @@ mod tests {
     #[test]
     fn test_typecheck_allowed_in_unsafe_block() {
         let code = r"
-            fn legal_deref(ptr: *const i32) -> i32 {
-                let val = unsafe {
-                    return *ptr;
-                };
-                return 0;
+            def legal_deref(ptr: Ptr<i32>) -> i32 {
+                let val = raw { ptr[0] }
+                val
             }
         ";
         let mut lexer = Lexer::new(code);

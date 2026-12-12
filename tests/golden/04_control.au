@@ -1,0 +1,19 @@
+// Golden test: control flow, ranges and loop values.
+
+def main() {
+    var total = 0
+    for n in 1..4 {
+        total += n
+    }
+
+    var i = 0
+    while i < 3 {
+        i += 1
+    }
+
+    let answer = loop {
+        break 42
+    }
+
+    println(total, i, answer)
+}

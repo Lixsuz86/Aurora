@@ -72,6 +72,9 @@ pub enum Commands {
     Check {
         /// Source file path (*.au)
         file: PathBuf,
+        /// Emit machine-readable JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
     },
 
     /// Format Aurora source files
@@ -81,6 +84,21 @@ pub enum Commands {
         /// Check if files are formatted without writing changes
         #[arg(long)]
         check: bool,
+        /// Emit machine-readable JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Rewrite Aurora sources from the pre-0.2 syntax to syntax v2
+    Migrate {
+        /// Source file path(s) to migrate
+        files: Vec<PathBuf>,
+        /// Report files that would change without writing them
+        #[arg(long)]
+        check: bool,
+        /// Emit machine-readable JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
     },
 
     /// Start the interactive Read-Eval-Print Loop (REPL)

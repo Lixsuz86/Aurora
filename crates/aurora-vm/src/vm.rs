@@ -739,6 +739,11 @@ impl Vm {
                             }
                             self.push(items[effective_idx].clone());
                         }
+                        (Value::Pointer(base), Value::Int(idx)) => {
+                            let address = base + (idx as usize) * 8;
+                            let value = self.memory.read_i64(address)?;
+                            self.push(Value::Int(value));
+                        }
                         (Value::String(s), Value::Int(idx)) => {
                             let len = s.chars().count();
                             let effective_idx = if idx < 0 {
@@ -784,6 +789,22 @@ impl Vm {
                                 });
                             }
                             items[effective_idx] = val.clone();
+                            self.push(val);
+                        }
+                        (Value::Pointer(base), Value::Int(idx)) => {
+                            let address = base + (idx as usize) * 8;
+                            match &val {
+                                Value::Int(i) => self.memory.write_i64(address, *i)?,
+                                Value::Float(f) => self.memory.write_f64(address, *f)?,
+                                Value::Bool(b) => self.memory.write_u8(address, u8::from(*b))?,
+                                Value::Pointer(p) => self.memory.write_u64(address, *p as u64)?,
+                                other => {
+                                    return Err(VmError::RuntimeError(format!(
+                                        "Cannot store {} through pointer",
+                                        other.type_name()
+                                    )))
+                                }
+                            }
                             self.push(val);
                         }
                         (t, _) => {

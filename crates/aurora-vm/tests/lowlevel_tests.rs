@@ -1,6 +1,5 @@
-//! End-to-end tests for Phase 8 low-level systems features:
-//! `unsafe` blocks, raw pointers, manual memory management, C ABI/FFI, and
-//! bit-level manipulation.
+//! End-to-end tests for low-level systems features: `raw` blocks, explicit
+//! pointers, manual memory management, C ABI/FFI, and bit-level manipulation.
 
 use aurora_lexer::Lexer;
 use aurora_parser::Parser;
@@ -53,18 +52,18 @@ fn assert_int(source: &str, expected: i64) {
 fn test_extern_c_abs_and_strlen() {
     let src = r#"
     extern "C" {
-        fn malloc(size: usize) -> *mut u8;
-        fn strlen(ptr: *const u8) -> usize;
-        fn cstr_from(ptr: *mut u8, text: string) -> *mut u8;
-        fn abs(x: i64) -> i64;
+        def malloc(size: usize) -> MutPtr<u8>
+        def strlen(ptr: Ptr<u8>) -> usize
+        def cstr_from(ptr: MutPtr<u8>, text: string) -> MutPtr<u8>
+        def abs(x: i64) -> i64
     }
 
-    fn main() -> i64 {
-        unsafe {
-            let buf: *mut u8 = malloc(16);
-            cstr_from(buf, "aurora");
-            assert_eq(strlen(buf), 6);
-            return abs(-42);
+    def main() -> i64 {
+        raw {
+            let buf: MutPtr<u8> = malloc(16)
+            cstr_from(buf, "aurora")
+            assert_eq(strlen(buf), 6)
+            abs(-42)
         }
     }
     "#;
@@ -76,20 +75,20 @@ fn test_extern_c_abs_and_strlen() {
 fn test_extern_c_memory_roundtrip() {
     let src = r#"
     extern "C" {
-        fn malloc(size: usize) -> *mut u8;
-        fn memset(dst: *mut u8, byte: i64, n: usize) -> *mut u8;
-        fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-        fn memcmp(a: *const u8, b: *const u8, n: usize) -> i64;
+        def malloc(size: usize) -> MutPtr<u8>
+        def memset(dst: MutPtr<u8>, byte: i64, n: usize) -> MutPtr<u8>
+        def memcpy(dst: MutPtr<u8>, src: Ptr<u8>, n: usize) -> MutPtr<u8>
+        def memcmp(a: Ptr<u8>, b: Ptr<u8>, n: usize) -> i64
     }
 
-    fn main() -> i64 {
-        unsafe {
-            let a: *mut u8 = malloc(8);
-            let b: *mut u8 = malloc(8);
-            memset(a, 65, 8);
-            memcpy(b, a, 8);
-            assert_eq(memcmp(a, b, 8), 0);
-            return ptr::read_u8(b);
+    def main() -> i64 {
+        raw {
+            let a: MutPtr<u8> = malloc(8)
+            let b: MutPtr<u8> = malloc(8)
+            memset(a, 65, 8)
+            memcpy(b, a, 8)
+            assert_eq(memcmp(a, b, 8), 0)
+            ptr.read_u8(b)
         }
     }
     "#;
@@ -101,16 +100,16 @@ fn test_extern_c_memory_roundtrip() {
 fn test_realloc_preserves_contents() {
     let src = r#"
     extern "C" {
-        fn malloc(size: usize) -> *mut i64;
-        fn realloc(ptr: *mut i64, size: usize) -> *mut i64;
+        def malloc(size: usize) -> MutPtr<i64>
+        def realloc(ptr: MutPtr<i64>, size: usize) -> MutPtr<i64>
     }
 
-    fn main() -> i64 {
-        unsafe {
-            let p: *mut i64 = malloc(8);
-            *p = 41;
-            let q: *mut i64 = realloc(p, 16);
-            return *q;
+    def main() -> i64 {
+        raw {
+            let p: MutPtr<i64> = malloc(8)
+            p[0] = 41
+            let q: MutPtr<i64> = realloc(p, 16)
+            q[0]
         }
     }
     "#;
@@ -121,10 +120,10 @@ fn test_realloc_preserves_contents() {
 #[test]
 fn test_address_of_and_deref() {
     let src = r"
-    fn main() -> i64 {
-        let x = 123;
-        let p = &x;
-        return unsafe { *p };
+    def main() -> i64 {
+        let x = 123
+        let p = ref x
+        raw { p[0] }
     }
     ";
 
@@ -133,10 +132,10 @@ fn test_address_of_and_deref() {
 
 #[test]
 fn test_sizeof_and_alignof_layout() {
-    // 8 (i64) + 1 (u8) + 4 (alignof i32) + 8 (*mut i64) = 21
+    // 8 (i64) + 1 (u8) + 4 (alignof i32) + 8 (MutPtr<i64>) = 21
     let src = r"
-    fn main() -> i64 {
-        return sizeof(i64) + sizeof(u8) + alignof(i32) + sizeof(*mut i64);
+    def main() -> i64 {
+        sizeof(i64) + sizeof(u8) + alignof(i32) + sizeof(MutPtr<i64>)
     }
     ";
 
@@ -146,18 +145,18 @@ fn test_sizeof_and_alignof_layout() {
 #[test]
 fn test_bit_manipulation_helpers() {
     let src = r#"
-    fn main() -> i64 {
-        assert_eq(bit::count_ones(0b1011), 3);
-        assert_eq(bit::and(0b1100, 0b1010), 0b1000);
-        assert_eq(bit::or(0b1000, 0b0010), 0b1010);
-        assert_eq(bit::shl(1, 4), 16);
-        assert_eq(bit::shr(16, 4), 1);
-        assert_eq(bit::rotl(1, 4), 16);
-        assert_eq(bit::rotr(16, 4), 1);
-        assert_eq(bit::swap_bytes(1), 72057594037927936);
-        assert_eq(bit::from_hex("0xff"), 255);
-        assert_eq(bit::to_hex(255), "0xff");
-        return bit::xor(0b1010, 0b0110);
+    def main() -> i64 {
+        assert_eq(bit.count_ones(0b1011), 3)
+        assert_eq(bit.and(0b1100, 0b1010), 0b1000)
+        assert_eq(bit.or(0b1000, 0b0010), 0b1010)
+        assert_eq(bit.shl(1, 4), 16)
+        assert_eq(bit.shr(16, 4), 1)
+        assert_eq(bit.rotl(1, 4), 16)
+        assert_eq(bit.rotr(16, 4), 1)
+        assert_eq(bit.swap_bytes(1), 72057594037927936)
+        assert_eq(bit.from_hex("0xff"), 255)
+        assert_eq(bit.to_hex(255), "0xff")
+        bit.xor(0b1010, 0b0110)
     }
     "#;
 
@@ -167,14 +166,14 @@ fn test_bit_manipulation_helpers() {
 #[test]
 fn test_ptr_namespace_roundtrip() {
     let src = r"
-    fn main() -> i64 {
-        assert(ptr::is_null(ptr::null()));
-        unsafe {
-            let q: *mut i64 = alloc(8);
-            ptr::write_i64(q, 77);
-            assert_eq(ptr::read_i64(q), 77);
-            assert_eq(ptr::offset(q, 0), q);
-            return ptr::read_i64(q);
+    def main() -> i64 {
+        assert(ptr.is_null(ptr.null()))
+        raw {
+            let q: MutPtr<i64> = mem.alloc::<i64>(1)
+            ptr.write_i64(q, 77)
+            assert_eq(ptr.read_i64(q), 77)
+            assert_eq(ptr.offset(q, 0), q)
+            ptr.read_i64(q)
         }
     }
     ";
@@ -185,10 +184,10 @@ fn test_ptr_namespace_roundtrip() {
 #[test]
 fn test_cpu_platform_queries() {
     let src = r"
-    fn main() -> string {
-        assert(cpu::cores() >= 1);
-        assert(cpu::page_size() > 0);
-        return cpu::arch();
+    def main() -> string {
+        assert(cpu.cores() >= 1)
+        assert(cpu.page_size() > 0)
+        cpu.arch()
     }
     ";
 
@@ -201,18 +200,18 @@ fn test_cpu_platform_queries() {
 #[test]
 fn test_unsafe_required_for_raw_pointer_access() {
     let src = r"
-    fn main() -> i64 {
-        let ptr: *mut i64 = alloc(8);
-        *ptr = 1;
-        return *ptr;
+    def main() -> i64 {
+        let ptr: MutPtr<i64> = mem.alloc::<i64>(1)
+        ptr[0] = 1
+        ptr[0]
     }
     ";
 
     let (result, _) = run_aurora_source(src);
-    assert!(result.is_err(), "raw pointer access should require unsafe");
+    assert!(result.is_err(), "raw pointer access should require raw");
     let message = result.unwrap_err();
     assert!(
-        message.contains("unsafe"),
-        "expected an unsafe-context diagnostic, got: {message}"
+        message.contains("unsafe") || message.contains("raw"),
+        "expected a raw-context diagnostic, got: {message}"
     );
 }

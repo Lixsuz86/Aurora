@@ -800,10 +800,40 @@ void av_get_index(Av *out, Av *target, Av *index_value) {
         av_string(out, tmp);
         return;
     }
+    if (target->tag == AV_PTR) {
+        av_need(target->p != NULL, "null pointer index");
+        int64_t value;
+        memcpy(&value, (char *)target->p + index * (int64_t)sizeof(int64_t),
+               sizeof(value));
+        av_int(out, value);
+        return;
+    }
     av_die("cannot index this value");
 }
 
 void av_set_index(Av *out, Av *target, Av *index_value, Av *value) {
+    if (target->tag == AV_PTR) {
+        av_need(target->p != NULL, "null pointer index");
+        void *slot =
+            (char *)target->p + av_as_int(index_value) * (int64_t)sizeof(int64_t);
+        switch (value->tag) {
+        case AV_INT:
+        case AV_BOOL:
+            memcpy(slot, &value->i, sizeof(int64_t));
+            break;
+        case AV_FLOAT:
+            memcpy(slot, &value->f, sizeof(double));
+            break;
+        case AV_PTR:
+            memcpy(slot, &value->p, sizeof(void *));
+            break;
+        default:
+            av_die("cannot store this value through a raw pointer");
+            break;
+        }
+        *out = *value;
+        return;
+    }
     AvArray *array = av_as_array(target);
     int64_t index = av_normalize_index(av_as_int(index_value), array->len);
     av_need(index >= 0 && index < array->len, "index out of bounds");

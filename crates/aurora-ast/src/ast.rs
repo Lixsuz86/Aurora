@@ -240,6 +240,27 @@ pub struct Pattern {
     pub span: Span,
 }
 
+/// A single call argument. Named arguments use `name: value`; positional
+/// arguments leave `name` as `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArg {
+    pub name: Option<Ident>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+impl CallArg {
+    #[inline]
+    pub fn positional(value: Expr) -> Self {
+        let span = value.span;
+        Self {
+            name: None,
+            value,
+            span,
+        }
+    }
+}
+
 impl Pattern {
     #[inline]
     pub fn new(kind: PatternKind, span: Span) -> Self {
@@ -269,7 +290,12 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
+    },
+    /// Explicit generic instantiation: `identity::<i64>`.
+    TypeApply {
+        callee: Box<Expr>,
+        type_args: Vec<TypeExpr>,
     },
     MemberAccess {
         object: Box<Expr>,
@@ -301,7 +327,7 @@ pub enum ExprKind {
         body: Block,
     },
     For {
-        var: Ident,
+        pattern: Pattern,
         iter: Box<Expr>,
         body: Block,
     },
@@ -325,7 +351,7 @@ pub enum ExprKind {
         expr: Box<Expr>,
         target_type: TypeExpr,
     },
-    UnsafeBlock(Block),
+    RawBlock(Block),
     Sizeof(TypeExpr),
     Alignof(TypeExpr),
 }

@@ -2,7 +2,8 @@
 
 use crate::error::ParseError;
 use aurora_ast::{
-    AssignOp, BinaryOp, Block, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, ExternBlock,
+    AssignOp, BinaryOp, Block, CallArg, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind,
+    ExternBlock,
     ExternFunction, FunctionDecl, Ident, ImplDecl, Item, ItemKind, Literal, MatchArm, Param,
     Pattern, PatternKind, Program, Span, Stmt, StmtKind, StructDecl, StructField, TraitDecl,
     TypeAliasDecl, TypeExpr, TypeExprKind, TypeParam, UnaryOp, UseDecl,
@@ -61,7 +62,10 @@ impl Precedence {
             TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Self::Factor,
             TokenKind::StarStar => Self::Power,
             TokenKind::As => Self::Cast,
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::Dot => Self::Call,
+            TokenKind::OpenParen
+            | TokenKind::OpenBracket
+            | TokenKind::Dot
+            | TokenKind::DoubleColon => Self::Call,
             _ => Self::Lowest,
         }
     }
@@ -73,12 +77,9 @@ pub struct Parser {
     tokens: Vec<Token>,
     position: usize,
     errors: Vec<ParseError>,
-    /// Set while parsing `impl` methods so a bare `self` parameter can use the
-    /// implementation target as its type.
+    /// Set while parsing `extend` methods so a bare `self` parameter can use
+    /// the extension target as its type.
     impl_target: Option<TypeExpr>,
-    /// Disabled while parsing a control-flow condition, where a following `{`
-    /// starts a block rather than a struct literal.
-    allow_struct_literal: bool,
 }
 
 impl Parser {
@@ -88,7 +89,6 @@ impl Parser {
             position: 0,
             errors: Vec::new(),
             impl_target: None,
-            allow_struct_literal: true,
         }
     }
 
@@ -109,6 +109,11 @@ impl Parser {
         let mut program = Program::default();
 
         while !self.is_at_end() {
+            self.skip_terminators();
+            if self.is_at_end() {
+                break;
+            }
+
             // Check for top-level items
             if self.is_item_start() {
                 match self.parse_item() {
@@ -140,38 +145,33 @@ impl Parser {
 
     fn is_item_start(&self) -> bool {
         match self.peek().kind {
-            TokenKind::Fn
+            TokenKind::Def
             | TokenKind::Struct
             | TokenKind::Enum
-            | TokenKind::Trait
-            | TokenKind::Impl
+            | TokenKind::Protocol
+            | TokenKind::Extend
             | TokenKind::Type
             | TokenKind::Use
             | TokenKind::Extern => true,
             TokenKind::Pub => matches!(
                 self.peek_ahead(1).kind,
-                TokenKind::Fn
+                TokenKind::Def
                     | TokenKind::Struct
                     | TokenKind::Enum
-                    | TokenKind::Trait
+                    | TokenKind::Protocol
                     | TokenKind::Type
             ),
-            TokenKind::Unsafe | TokenKind::Async => {
-                matches!(self.peek_ahead(1).kind, TokenKind::Fn)
-            }
             _ => false,
         }
     }
 
-    /// Parses an item declaration (fn, struct, enum, trait, impl, type, use).
+    /// Parses an item declaration (`def`, struct, enum, protocol, extend, type, use).
     pub fn parse_item(&mut self) -> Result<Item, ParseError> {
         let is_pub = self.match_token(&TokenKind::Pub);
-        let is_unsafe = self.match_token(&TokenKind::Unsafe);
-        let is_async = self.match_token(&TokenKind::Async);
 
         match self.peek().kind {
-            TokenKind::Fn => {
-                let func = self.parse_function_decl(is_pub, is_unsafe, is_async)?;
+            TokenKind::Def => {
+                let func = self.parse_function_decl(is_pub)?;
                 let span = func.body.span;
                 Ok(Item::new(ItemKind::Function(func), span))
             }
@@ -185,12 +185,12 @@ impl Parser {
                 let span = en.name.span;
                 Ok(Item::new(ItemKind::Enum(en), span))
             }
-            TokenKind::Trait => {
+            TokenKind::Protocol => {
                 let tr = self.parse_trait_decl(is_pub)?;
                 let span = tr.name.span;
                 Ok(Item::new(ItemKind::Trait(tr), span))
             }
-            TokenKind::Impl => {
+            TokenKind::Extend => {
                 let im = self.parse_impl_decl()?;
                 let span = im.target_type.span;
                 Ok(Item::new(ItemKind::Impl(im), span))
@@ -213,7 +213,7 @@ impl Parser {
             _ => {
                 let peek = self.peek();
                 Err(ParseError::UnexpectedToken {
-                    expected: "item declaration (fn, struct, enum, trait, impl, type, use)".into(),
+                    expected: "item declaration (def, struct, enum, protocol, extend, type, use)".into(),
                     found: peek.kind.to_string(),
                     span: peek.span,
                 })
@@ -221,39 +221,27 @@ impl Parser {
         }
     }
 
-    fn parse_function_decl(
-        &mut self,
-        is_pub: bool,
-        is_unsafe: bool,
-        is_async: bool,
-    ) -> Result<FunctionDecl, ParseError> {
-        self.parse_function_decl_inner(is_pub, is_unsafe, is_async, false)
+    fn parse_function_decl(&mut self, is_pub: bool) -> Result<FunctionDecl, ParseError> {
+        self.parse_function_decl_inner(is_pub, false)
     }
 
     /// Parses a function declaration. When `allow_signature_only` is set (as
-    /// inside trait bodies), a trailing `;` instead of a block declares a
-    /// required method without a default implementation.
-    #[allow(clippy::fn_params_excessive_bools)] // Mirrors the independent function modifiers.
+    /// inside protocol bodies), a signature without a block declares a
+    /// required method.
     fn parse_function_decl_inner(
         &mut self,
         is_pub: bool,
-        is_unsafe: bool,
-        is_async: bool,
         allow_signature_only: bool,
     ) -> Result<FunctionDecl, ParseError> {
-        self.consume(&TokenKind::Fn, "expected 'fn'")?;
+        self.consume(&TokenKind::Def, "expected 'def'")?;
         let name = self.parse_ident()?;
         let type_params = self.parse_type_params()?;
 
         self.consume(&TokenKind::OpenParen, "expected '(' after function name")?;
         let mut params = Vec::new();
         while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
-            // `self` / `mut self` shorthand inside an `impl` block.
-            if self.check(&TokenKind::SelfValue)
-                || (self.check(&TokenKind::Mut)
-                    && matches!(self.peek_ahead(1).kind, TokenKind::SelfValue))
-            {
-                let _ = self.match_token(&TokenKind::Mut);
+            // `self` shorthand inside an `extend` block.
+            if self.check(&TokenKind::SelfValue) {
                 let self_tok = self.consume(&TokenKind::SelfValue, "expected 'self'")?;
                 let type_annotation = if self.match_token(&TokenKind::Colon) {
                     self.parse_type_expr()?
@@ -300,9 +288,11 @@ impl Parser {
             None
         };
 
-        let (body, has_body) = if allow_signature_only && self.check(&TokenKind::Semicolon) {
-            let semi = self.advance();
-            (Block::new(Vec::new(), semi.span), false)
+        let (body, has_body) = if allow_signature_only
+            && !self.check(&TokenKind::OpenBrace)
+        {
+            let end = self.peek().span;
+            (Block::new(Vec::new(), end), false)
         } else {
             (self.parse_block()?, true)
         };
@@ -313,9 +303,9 @@ impl Parser {
             params,
             return_type,
             body,
-            is_unsafe,
+            is_unsafe: false,
             is_pub,
-            is_async,
+            is_async: false,
             has_body,
         })
     }
@@ -374,6 +364,7 @@ impl Parser {
         let type_params = self.parse_type_params()?;
 
         self.consume(&TokenKind::OpenBrace, "expected '{' after struct name")?;
+        self.skip_terminators();
         let mut fields = Vec::new();
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
             let field_pub = self.match_token(&TokenKind::Pub);
@@ -389,7 +380,9 @@ impl Parser {
                 span,
             });
 
+            self.skip_terminators();
             self.match_token(&TokenKind::Comma);
+            self.skip_terminators();
         }
         self.consume(&TokenKind::CloseBrace, "expected '}' closing struct body")?;
 
@@ -407,25 +400,55 @@ impl Parser {
         let type_params = self.parse_type_params()?;
 
         self.consume(&TokenKind::OpenBrace, "expected '{' after enum name")?;
+        self.skip_terminators();
         let mut variants = Vec::new();
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
             let var_name = self.parse_ident()?;
             let (kind, span) = if self.match_token(&TokenKind::OpenParen) {
+                // Parenthesised payloads may be positional (`Circle(f64)`) or
+                // named (`Rect(width: i64, height: i64)`).
                 let mut tuple_types = Vec::new();
+                let mut struct_fields = Vec::new();
+                let mut is_struct = false;
                 while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
-                    tuple_types.push(self.parse_type_expr()?);
+                    let named = matches!(self.peek().kind, TokenKind::Ident(_))
+                        && matches!(self.peek_ahead(1).kind, TokenKind::Colon);
+                    if named {
+                        is_struct = true;
+                        let fn_name = self.parse_ident()?;
+                        self.consume(&TokenKind::Colon, "expected ':' after field name")?;
+                        let fty = self.parse_type_expr()?;
+                        let fspan = fn_name.span.merge(fty.span);
+                        struct_fields.push(StructField {
+                            name: fn_name,
+                            ty: fty,
+                            is_pub: true,
+                            span: fspan,
+                        });
+                    } else {
+                        tuple_types.push(self.parse_type_expr()?);
+                    }
                     if !self.match_token(&TokenKind::Comma) {
                         break;
                     }
+                    self.skip_terminators();
                 }
                 let close =
-                    self.consume(&TokenKind::CloseParen, "expected ')' after tuple variant")?;
-                (
-                    EnumVariantKind::Tuple(tuple_types),
-                    var_name.span.merge(close.span),
-                )
+                    self.consume(&TokenKind::CloseParen, "expected ')' after variant payload")?;
+                if is_struct {
+                    (
+                        EnumVariantKind::Struct(struct_fields),
+                        var_name.span.merge(close.span),
+                    )
+                } else {
+                    (
+                        EnumVariantKind::Tuple(tuple_types),
+                        var_name.span.merge(close.span),
+                    )
+                }
             } else if self.match_token(&TokenKind::OpenBrace) {
                 let mut struct_fields = Vec::new();
+                self.skip_terminators();
                 while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
                     let fn_name = self.parse_ident()?;
                     self.consume(&TokenKind::Colon, "expected ':'")?;
@@ -437,7 +460,9 @@ impl Parser {
                         is_pub: true,
                         span: fspan,
                     });
+                    self.skip_terminators();
                     self.match_token(&TokenKind::Comma);
+                    self.skip_terminators();
                 }
                 let close =
                     self.consume(&TokenKind::CloseBrace, "expected '}' after struct variant")?;
@@ -455,7 +480,9 @@ impl Parser {
                 span,
             });
 
+            self.skip_terminators();
             self.match_token(&TokenKind::Comma);
+            self.skip_terminators();
         }
         self.consume(&TokenKind::CloseBrace, "expected '}' closing enum body")?;
 
@@ -468,20 +495,20 @@ impl Parser {
     }
 
     fn parse_trait_decl(&mut self, is_pub: bool) -> Result<TraitDecl, ParseError> {
-        self.consume(&TokenKind::Trait, "expected 'trait'")?;
+        self.consume(&TokenKind::Protocol, "expected 'protocol'")?;
         let name = self.parse_ident()?;
         let type_params = self.parse_type_params()?;
 
-        self.consume(&TokenKind::OpenBrace, "expected '{' after trait name")?;
+        self.consume(&TokenKind::OpenBrace, "expected '{' after protocol name")?;
+        self.skip_terminators();
         let mut methods = Vec::new();
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
             let m_pub = self.match_token(&TokenKind::Pub);
-            let m_unsafe = self.match_token(&TokenKind::Unsafe);
-            let m_async = self.match_token(&TokenKind::Async);
-            let method = self.parse_function_decl_inner(m_pub, m_unsafe, m_async, true)?;
+            let method = self.parse_function_decl_inner(m_pub, true)?;
             methods.push(method);
+            self.skip_terminators();
         }
-        self.consume(&TokenKind::CloseBrace, "expected '}' closing trait body")?;
+        self.consume(&TokenKind::CloseBrace, "expected '}' closing protocol body")?;
 
         Ok(TraitDecl {
             name,
@@ -492,42 +519,35 @@ impl Parser {
     }
 
     fn parse_impl_decl(&mut self) -> Result<ImplDecl, ParseError> {
-        self.consume(&TokenKind::Impl, "expected 'impl'")?;
-        let type_params = self.parse_type_params()?;
-        let first_type = self.parse_type_expr()?;
+        self.consume(&TokenKind::Extend, "expected 'extend'")?;
+        let target_type = self.parse_type_expr()?;
 
-        let (trait_name, target_type) = if self.match_token(&TokenKind::For) {
-            let trait_span = first_type.span;
-            let trait_ident = match first_type.kind {
-                TypeExprKind::Named(trait_ident) => trait_ident,
-                TypeExprKind::Generic { name, .. } => name,
-                _ => {
-                    return Err(ParseError::Custom {
-                        message: "Trait name in impl block must be an identifier".into(),
-                        span: trait_span,
-                    });
-                }
-            };
-            let actual_target = self.parse_type_expr()?;
-            (Some(trait_ident), actual_target)
+        let trait_name = if self.match_token(&TokenKind::Colon) {
+            let name = self.parse_ident()?;
+            // Multiple protocols are accepted syntactically; the first one is
+            // retained for the current single-protocol implementation.
+            while self.match_token(&TokenKind::Plus) {
+                let _ = self.parse_ident()?;
+            }
+            Some(name)
         } else {
-            (None, first_type)
+            None
         };
 
-        self.consume(&TokenKind::OpenBrace, "expected '{' after impl header")?;
+        self.consume(&TokenKind::OpenBrace, "expected '{' after extend header")?;
+        self.skip_terminators();
         let mut methods = Vec::new();
         let previous_target = self.impl_target.replace(target_type.clone());
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
             let m_pub = self.match_token(&TokenKind::Pub);
-            let m_unsafe = self.match_token(&TokenKind::Unsafe);
-            let m_async = self.match_token(&TokenKind::Async);
-            methods.push(self.parse_function_decl(m_pub, m_unsafe, m_async)?);
+            methods.push(self.parse_function_decl(m_pub)?);
+            self.skip_terminators();
         }
         self.impl_target = previous_target;
-        self.consume(&TokenKind::CloseBrace, "expected '}' closing impl body")?;
+        self.consume(&TokenKind::CloseBrace, "expected '}' closing extend body")?;
 
         Ok(ImplDecl {
-            type_params,
+            type_params: Vec::new(),
             trait_name,
             target_type,
             methods,
@@ -539,7 +559,7 @@ impl Parser {
         let name = self.parse_ident()?;
         self.consume(&TokenKind::Equal, "expected '=' after type alias name")?;
         let target = self.parse_type_expr()?;
-        self.match_token(&TokenKind::Semicolon);
+        self.skip_terminators();
 
         Ok(TypeAliasDecl {
             name,
@@ -561,13 +581,13 @@ impl Parser {
 
             path.push(self.parse_ident()?);
 
-            if self.match_token(&TokenKind::DoubleColon) {
+            if self.match_token(&TokenKind::Dot) || self.match_token(&TokenKind::DoubleColon) {
                 continue;
             }
             break;
         }
 
-        self.match_token(&TokenKind::Semicolon);
+        self.skip_terminators();
 
         Ok(UseDecl { path, is_glob })
     }
@@ -584,10 +604,11 @@ impl Parser {
         };
 
         self.consume(&TokenKind::OpenBrace, "expected '{' after extern ABI")?;
+        self.skip_terminators();
         let mut functions = Vec::new();
 
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
-            self.consume(&TokenKind::Fn, "expected 'fn' in extern block")?;
+            self.consume(&TokenKind::Def, "expected 'def' in extern block")?;
             let name = self.parse_ident()?;
 
             self.consume(
@@ -621,12 +642,10 @@ impl Parser {
                 None
             };
 
-            let end = self.consume(
-                &TokenKind::Semicolon,
-                "expected ';' after extern function declaration",
-            )?;
+            let end_span = self.peek().span;
+            self.skip_terminators();
             functions.push(ExternFunction {
-                span: name.span.merge(end.span),
+                span: name.span.merge(end_span),
                 name,
                 params,
                 return_type,
@@ -643,7 +662,7 @@ impl Parser {
 
     /// Parses a single statement.
     pub fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
-        if self.check(&TokenKind::Let) {
+        if self.check(&TokenKind::Let) || self.check(&TokenKind::Var) {
             self.parse_let_statement()
         } else if self.check(&TokenKind::Const) {
             self.parse_const_statement()
@@ -655,15 +674,15 @@ impl Parser {
             Ok(Stmt::new(StmtKind::Item(item), span))
         } else {
             let expr = self.parse_expression(Precedence::Lowest)?;
-            self.match_token(&TokenKind::Semicolon);
+            self.skip_terminators();
             let span = expr.span;
             Ok(Stmt::new(StmtKind::Expr(expr), span))
         }
     }
 
     fn parse_let_statement(&mut self) -> Result<Stmt, ParseError> {
-        let let_token = self.consume(&TokenKind::Let, "expected 'let'")?;
-        let is_mutable = self.match_token(&TokenKind::Mut);
+        let start_token = self.advance();
+        let is_mutable = start_token.kind == TokenKind::Var;
         let name = self.parse_ident()?;
 
         let type_annotation = if self.match_token(&TokenKind::Colon) {
@@ -678,10 +697,10 @@ impl Parser {
             None
         };
 
-        self.match_token(&TokenKind::Semicolon);
+        self.skip_terminators();
 
         let end_span = initializer.as_ref().map_or(name.span, |expr| expr.span);
-        let span = let_token.span.merge(end_span);
+        let span = start_token.span.merge(end_span);
 
         Ok(Stmt::new(
             StmtKind::Let {
@@ -706,7 +725,7 @@ impl Parser {
 
         self.consume(&TokenKind::Equal, "expected '=' for const initializer")?;
         let initializer = self.parse_expression(Precedence::Lowest)?;
-        self.match_token(&TokenKind::Semicolon);
+        self.skip_terminators();
 
         let span = const_token.span.merge(initializer.span);
 
@@ -722,23 +741,22 @@ impl Parser {
 
     fn parse_return_statement(&mut self) -> Result<Stmt, ParseError> {
         let ret = self.consume(&TokenKind::Return, "expected 'return'")?;
-        let value = if !self.check(&TokenKind::Semicolon)
-            && !self.check(&TokenKind::CloseBrace)
-            && !self.is_at_end()
-        {
-            Some(self.parse_expression(Precedence::Lowest)?)
-        } else {
+        let value = if self.at_statement_end() {
             None
+        } else {
+            Some(self.parse_expression(Precedence::Lowest)?)
         };
 
-        self.match_token(&TokenKind::Semicolon);
+        self.skip_terminators();
         let span = value.as_ref().map_or(ret.span, |v| ret.span.merge(v.span));
         Ok(Stmt::new(StmtKind::Return(value), span))
     }
 
-    /// Parses a block enclosed in curly braces: `{ stmt1; stmt2; expr }`.
+    /// Parses a block enclosed in curly braces. Statements are separated by
+    /// newlines; the final expression produces the block value.
     pub fn parse_block(&mut self) -> Result<Block, ParseError> {
         let open = self.consume(&TokenKind::OpenBrace, "expected '{' to open block")?;
+        self.skip_terminators();
         let mut statements = Vec::new();
 
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
@@ -749,6 +767,7 @@ impl Parser {
                     self.synchronize();
                 }
             }
+            self.skip_terminators();
         }
 
         let close = self.consume(&TokenKind::CloseBrace, "expected '}' to close block")?;
@@ -760,36 +779,7 @@ impl Parser {
     pub fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
         let start = self.peek().span;
 
-        let mut ty = if self.match_token(&TokenKind::Star) {
-            // Raw pointer: *const T or *mut T
-            let is_mut = if self.match_token(&TokenKind::Mut) {
-                true
-            } else {
-                self.match_token(&TokenKind::Const);
-                false
-            };
-            let inner = self.parse_type_expr()?;
-            let span = start.merge(inner.span);
-            TypeExpr::new(
-                TypeExprKind::Pointer {
-                    inner: Box::new(inner),
-                    is_mutable: is_mut,
-                },
-                span,
-            )
-        } else if self.match_token(&TokenKind::Ampersand) {
-            // Reference: &T or &mut T
-            let is_mut = self.match_token(&TokenKind::Mut);
-            let inner = self.parse_type_expr()?;
-            let span = start.merge(inner.span);
-            TypeExpr::new(
-                TypeExprKind::Reference {
-                    inner: Box::new(inner),
-                    is_mutable: is_mut,
-                },
-                span,
-            )
-        } else if self.match_token(&TokenKind::OpenBracket) {
+        let mut ty = if self.match_token(&TokenKind::OpenBracket) {
             // Array / Slice: [T] or [T; N]
             let elem = self.parse_type_expr()?;
             let size = if self.match_token(&TokenKind::Semicolon) {
@@ -845,10 +835,18 @@ impl Parser {
                     }
                 }
                 let close = self.consume_generic_close("expected '>' closing generic args")?;
-                TypeExpr::new(
-                    TypeExprKind::Generic { name: id, args },
-                    start.merge(close.span),
-                )
+                let span = start.merge(close.span);
+                if args.len() == 1 && (id.name == "Ptr" || id.name == "MutPtr") {
+                    TypeExpr::new(
+                        TypeExprKind::Pointer {
+                            inner: Box::new(args[0].clone()),
+                            is_mutable: id.name == "MutPtr",
+                        },
+                        span,
+                    )
+                } else {
+                    TypeExpr::new(TypeExprKind::Generic { name: id, args }, span)
+                }
             } else {
                 TypeExpr::new(TypeExprKind::Named(id.clone()), id.span)
             }
@@ -883,20 +881,33 @@ impl Parser {
     /// `if`/`while`/`for` and the value of `match`). Struct literals remain
     /// available inside parentheses, calls, and indexing.
     fn parse_condition_expression(&mut self) -> Result<Expr, ParseError> {
-        let saved = self.allow_struct_literal;
-        self.allow_struct_literal = false;
-        let result = self.parse_expression(Precedence::Lowest);
-        self.allow_struct_literal = saved;
-        result
+        self.parse_expression(Precedence::Lowest)
     }
 
-    /// Parses a nested expression where struct literals are always allowed.
+    /// Parses a nested expression (inside `(...)`, `[...]` or an argument list).
     fn parse_nested_expression(&mut self, precedence: Precedence) -> Result<Expr, ParseError> {
-        let saved = self.allow_struct_literal;
-        self.allow_struct_literal = true;
-        let result = self.parse_expression(precedence);
-        self.allow_struct_literal = saved;
-        result
+        self.parse_expression(precedence)
+    }
+
+    /// Skips any newline or legacy semicolon statement separators.
+    fn skip_terminators(&mut self) {
+        while matches!(
+            self.peek().kind,
+            TokenKind::Newline | TokenKind::Semicolon
+        ) {
+            self.advance();
+        }
+    }
+
+    /// Returns true when the current token ends a statement.
+    fn at_statement_end(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Newline
+                | TokenKind::Semicolon
+                | TokenKind::CloseBrace
+                | TokenKind::Eof
+        )
     }
 
     /// Prefix Pratt parsing: handles literals, variables, prefix unary, groupings, blocks, ifs, matches, loops.
@@ -923,10 +934,15 @@ impl Parser {
 
             TokenKind::Ident(name) => {
                 let id = Ident::new(name, token.span);
-                // Check if it's a path: ident::ident
-                let (path, path_span) = if self.check(&TokenKind::DoubleColon) {
+                // Legacy path syntax `a::b` remains valid for module paths.
+                let (path, path_span) = if self.check(&TokenKind::DoubleColon)
+                    && matches!(self.peek_ahead(1).kind, TokenKind::Ident(_))
+                {
                     let mut path = vec![id];
-                    while self.match_token(&TokenKind::DoubleColon) {
+                    while self.check(&TokenKind::DoubleColon)
+                        && matches!(self.peek_ahead(1).kind, TokenKind::Ident(_))
+                    {
+                        self.advance();
                         path.push(self.parse_ident()?);
                     }
                     let end_span = path.last().map_or(token.span, |id| id.span);
@@ -934,10 +950,6 @@ impl Parser {
                 } else {
                     (vec![id], token.span)
                 };
-
-                if self.allow_struct_literal && self.check(&TokenKind::OpenBrace) {
-                    return self.parse_struct_literal(path, path_span);
-                }
 
                 match path.as_slice() {
                     [id] => Ok(Expr::new(ExprKind::Variable(id.clone()), path_span)),
@@ -1005,11 +1017,11 @@ impl Parser {
                 Ok(Expr::new(ExprKind::Block(block), span))
             }
 
-            // Unsafe block: unsafe { ... }
-            TokenKind::Unsafe => {
+            // Raw block: raw { ... }
+            TokenKind::Raw => {
                 let block = self.parse_block()?;
                 let span = token.span.merge(block.span);
-                Ok(Expr::new(ExprKind::UnsafeBlock(block), span))
+                Ok(Expr::new(ExprKind::RawBlock(block), span))
             }
 
             // Sizeof / Alignof expressions
@@ -1045,13 +1057,10 @@ impl Parser {
                 Ok(Expr::new(ExprKind::Loop { body }, span))
             }
             TokenKind::Break => {
-                let value = if !self.check(&TokenKind::Semicolon)
-                    && !self.check(&TokenKind::CloseBrace)
-                    && !self.is_at_end()
-                {
-                    Some(Box::new(self.parse_expression(Precedence::Lowest)?))
-                } else {
+                let value = if self.at_statement_end() {
                     None
+                } else {
+                    Some(Box::new(self.parse_expression(Precedence::Lowest)?))
                 };
                 let end_span = value.as_ref().map_or(token.span, |v| v.span);
                 Ok(Expr::new(
@@ -1061,13 +1070,10 @@ impl Parser {
             }
             TokenKind::Continue => Ok(Expr::new(ExprKind::Continue, token.span)),
             TokenKind::Return => {
-                let value = if !self.check(&TokenKind::Semicolon)
-                    && !self.check(&TokenKind::CloseBrace)
-                    && !self.is_at_end()
-                {
-                    Some(Box::new(self.parse_expression(Precedence::Lowest)?))
-                } else {
+                let value = if self.at_statement_end() {
                     None
+                } else {
+                    Some(Box::new(self.parse_expression(Precedence::Lowest)?))
                 };
                 let end_span = value.as_ref().map_or(token.span, |v| v.span);
                 Ok(Expr::new(
@@ -1113,21 +1119,10 @@ impl Parser {
                     span,
                 ))
             }
-            TokenKind::Star => {
-                // Pointer dereference: *ptr
-                let operand = self.parse_expression(Precedence::Unary)?;
-                let span = token.span.merge(operand.span);
-                Ok(Expr::new(
-                    ExprKind::Unary {
-                        op: UnaryOp::Deref,
-                        operand: Box::new(operand),
-                    },
-                    span,
-                ))
-            }
-            TokenKind::Ampersand => {
-                // Address-of: &val or &mut val
-                let op = if self.match_token(&TokenKind::Mut) {
+            TokenKind::Ref => {
+                // Address-of: `ref place` or `ref mut place`.
+                let mutable = self.match_token(&TokenKind::Mut);
+                let op = if mutable {
                     UnaryOp::AddressOfMut
                 } else {
                     UnaryOp::AddressOf
@@ -1182,20 +1177,63 @@ impl Parser {
         let op_token = self.advance();
 
         match op_token.kind {
-            // Function call: expr(args)
+            // Function or constructor call: expr(args)
             TokenKind::OpenParen => {
                 let mut args = Vec::new();
                 while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
-                    args.push(self.parse_nested_expression(Precedence::Lowest)?);
+                    let arg_start = self.peek().span;
+                    let name = if matches!(self.peek().kind, TokenKind::Ident(_))
+                        && matches!(self.peek_ahead(1).kind, TokenKind::Colon)
+                    {
+                        let name = self.parse_ident()?;
+                        self.consume(&TokenKind::Colon, "expected ':' after argument name")?;
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    let value = self.parse_nested_expression(Precedence::Lowest)?;
+                    let span = arg_start.merge(value.span);
+                    args.push(CallArg { name, value, span });
                     if !self.match_token(&TokenKind::Comma) {
                         break;
                     }
+                    self.skip_terminators();
                 }
                 let close = self.consume(&TokenKind::CloseParen, "expected ')' closing call")?;
                 let span = left.span.merge(close.span);
+
+                // Named arguments are struct construction:
+                // `Point(x: 1, y: 2)` and `Shape.Rect(width: 3, height: 5)`.
+                if args.iter().any(|arg| arg.name.is_some()) {
+                    if let Some(path) = expr_to_path(&left) {
+                        if path_is_type_like(&path) {
+                            let mut fields = Vec::with_capacity(args.len());
+                            for arg in args {
+                                let Some(name) = arg.name else {
+                                    return Err(ParseError::Custom {
+                                        message: "constructor arguments must be named".into(),
+                                        span: arg.span,
+                                    });
+                                };
+                                fields.push((name, arg.value));
+                            }
+                            return Ok(Expr::new(ExprKind::StructLiteral { path, fields }, span));
+                        }
+                    }
+                }
+
+                // Enum variants use a dot in v2: `Shape.Circle(2.0)`.
+                let callee = match expr_to_path(&left) {
+                    Some(path) if path.len() >= 2 && path_is_type_like(&path) => {
+                        let pspan = left.span;
+                        Expr::new(ExprKind::Path(path), pspan)
+                    }
+                    _ => left,
+                };
+
                 Ok(Expr::new(
                     ExprKind::Call {
-                        callee: Box::new(left),
+                        callee: Box::new(callee),
                         args,
                     },
                     span,
@@ -1216,14 +1254,49 @@ impl Parser {
                 ))
             }
 
-            // Member access: expr.ident
+            // Member access or enum variant: `value.member` / `Shape.Empty`.
             TokenKind::Dot => {
                 let member = self.parse_ident()?;
                 let span = left.span.merge(member.span);
+
+                if let Some(mut path) = expr_to_path(&left) {
+                    if path_is_type_like(&path) && is_type_name(&member) {
+                        path.push(member);
+                        return Ok(Expr::new(ExprKind::Path(path), span));
+                    }
+                }
+
                 Ok(Expr::new(
                     ExprKind::MemberAccess {
                         object: Box::new(left),
                         member,
+                    },
+                    span,
+                ))
+            }
+
+            // Explicit generic instantiation: `identity::<i64>`.
+            TokenKind::DoubleColon => {
+                self.consume(
+                    &TokenKind::Lt,
+                    "expected '<' after '::' in explicit generic instantiation",
+                )?;
+                let mut type_args = Vec::new();
+                while !self.check(&TokenKind::Gt)
+                    && !self.check(&TokenKind::Shr)
+                    && !self.is_at_end()
+                {
+                    type_args.push(self.parse_type_expr()?);
+                    if !self.match_token(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let close = self.consume_generic_close("expected '>' closing type arguments")?;
+                let span = left.span.merge(close.span);
+                Ok(Expr::new(
+                    ExprKind::TypeApply {
+                        callee: Box::new(left),
+                        type_args,
                     },
                     span,
                 ))
@@ -1367,6 +1440,7 @@ impl Parser {
 
     fn is_range_end(&self) -> bool {
         self.check(&TokenKind::Semicolon)
+            || self.check(&TokenKind::Newline)
             || self.check(&TokenKind::CloseBrace)
             || self.check(&TokenKind::CloseParen)
             || self.check(&TokenKind::CloseBracket)
@@ -1407,6 +1481,7 @@ impl Parser {
     fn parse_match_expr(&mut self, start_span: Span) -> Result<Expr, ParseError> {
         let value = self.parse_condition_expression()?;
         self.consume(&TokenKind::OpenBrace, "expected '{' after match target")?;
+        self.skip_terminators();
 
         let mut arms = Vec::new();
         while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
@@ -1436,7 +1511,7 @@ impl Parser {
                 body,
                 span: arm_span,
             });
-
+            self.skip_terminators();
             self.match_token(&TokenKind::Comma);
         }
 
@@ -1452,46 +1527,6 @@ impl Parser {
         ))
     }
 
-    fn parse_struct_literal(
-        &mut self,
-        path: Vec<Ident>,
-        start_span: Span,
-    ) -> Result<Expr, ParseError> {
-        let saved = self.allow_struct_literal;
-        self.allow_struct_literal = true;
-        let parsed = self.parse_struct_literal_body();
-        self.allow_struct_literal = saved;
-
-        let (fields, close) = parsed?;
-        Ok(Expr::new(
-            ExprKind::StructLiteral { path, fields },
-            start_span.merge(close.span),
-        ))
-    }
-
-    fn parse_struct_literal_body(&mut self) -> Result<(Vec<(Ident, Expr)>, Token), ParseError> {
-        self.consume(&TokenKind::OpenBrace, "expected '{' in struct literal")?;
-        let mut fields = Vec::new();
-        while !self.check(&TokenKind::CloseBrace) && !self.is_at_end() {
-            let field_name = self.parse_ident()?;
-            let value = if self.match_token(&TokenKind::Colon) {
-                self.parse_expression(Precedence::Lowest)?
-            } else {
-                Expr::new(ExprKind::Variable(field_name.clone()), field_name.span)
-            };
-            fields.push((field_name, value));
-
-            if !self.match_token(&TokenKind::Comma) {
-                break;
-            }
-        }
-        let close = self.consume(
-            &TokenKind::CloseBrace,
-            "expected '}' closing struct literal",
-        )?;
-        Ok((fields, close))
-    }
-
     fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
         let tok = self.advance();
         match tok.kind {
@@ -1501,7 +1536,8 @@ impl Parser {
             TokenKind::Ident(name) => {
                 let id = Ident::new(name, tok.span);
                 let mut path = vec![id];
-                while self.match_token(&TokenKind::DoubleColon) {
+                while self.check(&TokenKind::DoubleColon) || self.check(&TokenKind::Dot) {
+                    self.advance();
                     path.push(self.parse_ident()?);
                 }
                 let end_span = path.last().map_or(tok.span, |id| id.span);
@@ -1610,14 +1646,14 @@ impl Parser {
     }
 
     fn parse_for_expr(&mut self, start_span: Span) -> Result<Expr, ParseError> {
-        let var = self.parse_ident()?;
+        let pattern = self.parse_pattern()?;
         self.consume(&TokenKind::In, "expected 'in' in for loop")?;
         let iter = self.parse_condition_expression()?;
         let body = self.parse_block()?;
         let span = start_span.merge(body.span);
         Ok(Expr::new(
             ExprKind::For {
-                var,
+                pattern,
                 iter: Box::new(iter),
                 body,
             },
@@ -1695,18 +1731,22 @@ impl Parser {
     /// Error recovery synchronization: advances past the offending token sequence until a safe statement/item boundary.
     pub fn synchronize(&mut self) {
         while !self.is_at_end() {
-            if self.previous().kind == TokenKind::Semicolon {
+            if matches!(
+                self.previous().kind,
+                TokenKind::Semicolon | TokenKind::Newline
+            ) {
                 return;
             }
 
             match self.peek().kind {
-                TokenKind::Fn
+                TokenKind::Def
                 | TokenKind::Let
+                | TokenKind::Var
                 | TokenKind::Const
                 | TokenKind::Struct
                 | TokenKind::Enum
-                | TokenKind::Trait
-                | TokenKind::Impl
+                | TokenKind::Protocol
+                | TokenKind::Extend
                 | TokenKind::Type
                 | TokenKind::Use
                 | TokenKind::If
@@ -1714,7 +1754,8 @@ impl Parser {
                 | TokenKind::For
                 | TokenKind::Loop
                 | TokenKind::Return
-                | TokenKind::Unsafe => return,
+                | TokenKind::Raw
+                | TokenKind::Newline => return,
                 _ => {
                     self.advance();
                 }
@@ -1776,6 +1817,34 @@ impl Parser {
     }
 }
 
+/// True when an identifier follows type-naming conventions (`PascalCase`).
+fn is_type_name(ident: &Ident) -> bool {
+    ident
+        .name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+}
+
+/// Flattens a chain of member accesses into a path when possible.
+fn expr_to_path(expr: &Expr) -> Option<Vec<Ident>> {
+    match &expr.kind {
+        ExprKind::Variable(ident) => Some(vec![ident.clone()]),
+        ExprKind::Path(path) => Some(path.clone()),
+        ExprKind::MemberAccess { object, member } => {
+            let mut path = expr_to_path(object)?;
+            path.push(member.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+/// True when the first segment of a path is a type-like name.
+fn path_is_type_like(path: &[Ident]) -> bool {
+    path.first().is_some_and(is_type_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1816,7 +1885,7 @@ mod tests {
     #[test]
     fn test_parse_function_and_pipeline() {
         let code = r"
-            fn transform(data: [i32]) -> i32 {
+            def transform(data: [i32]) -> i32 {
                 return data |> filter() |> sum()
             }
         ";
@@ -1840,13 +1909,13 @@ mod tests {
     fn test_parse_struct_and_enum() {
         let code = r"
             struct Point {
-                pub x: f64,
-                pub y: f64,
+                x: f64
+                y: f64
             }
 
             enum Result {
-                Ok(i32),
-                Err(string),
+                Ok(i32)
+                Err(string)
             }
         ";
         let mut lexer = Lexer::new(code);
@@ -1860,8 +1929,10 @@ mod tests {
     #[test]
     fn test_parse_unsafe_and_pointer() {
         let code = r"
-            unsafe fn memcopy(dest: *mut u8, src: *const u8, len: usize) {
-                *dest = *src;
+            def memcopy(dest: MutPtr<u8>, src: Ptr<u8>, len: usize) {
+                raw {
+                    dest[0] = src[0]
+                }
             }
         ";
         let mut lexer = Lexer::new(code);
@@ -1871,22 +1942,24 @@ mod tests {
 
         assert_eq!(program.items.len(), 1);
         if let ItemKind::Function(f) = &program.items[0].kind {
-            assert!(f.is_unsafe);
+            assert!(!f.is_unsafe);
             assert_eq!(f.params.len(), 3);
+            assert!(matches!(
+                f.body.statements.first().map(|s| &s.kind),
+                Some(StmtKind::Expr(e)) if matches!(e.kind, ExprKind::RawBlock(_))
+            ));
         } else {
-            panic!("Expected unsafe function");
+            panic!("Expected function with raw block");
         }
     }
 
     #[test]
     fn test_parse_match_expression() {
-        let code = r#"
-            let res = match status {
-                0 => "ok",
-                1 => "warn",
-                _ => "error"
-            }
-        "#;
+        let code = r#"let res = match status {
+            0 => "ok"
+            1 => "warn"
+            _ => "error"
+        }"#;
         let mut lexer = Lexer::new(code);
         let tokens = lexer.tokenize();
         let mut parser = Parser::new(tokens);
@@ -1909,9 +1982,9 @@ mod tests {
     fn test_parse_extern_c_block() {
         let code = r#"
             extern "C" {
-                fn malloc(size: usize) -> *mut u8;
-                fn strlen(ptr: *const u8) -> usize;
-                fn free(ptr: *mut u8);
+                def malloc(size: usize) -> MutPtr<u8>
+                def strlen(ptr: Ptr<u8>) -> usize
+                def free(ptr: MutPtr<u8>)
             }
         "#;
         let mut lexer = Lexer::new(code);

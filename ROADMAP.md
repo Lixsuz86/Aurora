@@ -46,7 +46,7 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 - [x] Zengin Soyut Söz Dizimi Ağacı (AST) tanımları.
 - [x] Pratt Parsing algoritması ile öncelik tabanlı (precedence) ikili/tekli operatör çözümleme.
 - [x] İfadeler (Expressions): Değişken atamaları, fonksiyon çağrıları, lambda ifadeleri, match blokları, if-else, döngüler (`while`, `for`, `loop`), pipeline (`|>`), dizi indeksleme, üye erişimi, aralıklar.
-- [x] Tanımlamalar (Declarations): `fn`, `let`, `mut`, `const`, `struct`, `enum`, `trait`, `impl`, `type`, `use`, `unsafe fn`.
+- [x] Tanımlamalar (Declarations): `def`, `let`, `var`, `const`, `struct`, `enum`, `protocol`, `extend`, `type`, `use`, `raw`.
 - [x] Hata kurtarma (Error recovery): Parser'ın ilk hatada durmayıp sonraki hataları da tespit edebilmesi (`synchronize`).
 
 ### Faz 4: Semantik Analiz & Tip Sistemi (Sema)
@@ -78,8 +78,8 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 - [x] Eşzamanlılık ve Kanallar (Channels, async/await temelleri).
 
 ### Faz 8: Düşük Seviyeli Sistem Yetenekleri & FFI
-- [x] `unsafe` blokları ve doğrudan bellek işaretçileri (`*const T`, `*mut T`).
-- [x] Manuel bellek yönetimi API'leri (`alloc`, `free`, `realloc`).
+- [x] `raw { }` blokları ve doğrudan bellek işaretçileri (`Ptr<T>`, `MutPtr<T>`).
+- [x] Manuel bellek yönetimi API'leri (`mem.alloc`, `mem.free`, `mem.copy`, `mem.fill`).
 - [x] C ABI Uyumluluğu: `extern "C"` bildirimleri ve host C-ABI fonksiyonları (`malloc`, `memcpy`, `strlen`, ...).
 - [x] Bit düzeyinde manipülasyon ve donanım kontrol yetenekleri.
 
@@ -88,6 +88,13 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 - [x] Platforma özgü optimize edilmiş makine kodu (ELF, PE/COFF, Mach-O) üretimi (`clang` ve `--target <triple>` ile).
 - [x] LTO (Link-Time Optimization) ve agresif optimizasyon bayrakları (`--lto`, `-O0..-O3`).
 
+### Faz 10: Syntax v2 ve Araç Zinciri
+- [x] Tek dilbilgisi / iki güç seviyesi sözleşmesi (`docs/syntax-v2.md`, `docs/grammar.ebnf`, `docs/style.md`, `docs/ai-guide.md`).
+- [x] `def`, `let`/`var`, `protocol`/`extend`, `raw { }`, `Ptr<T>`/`MutPtr<T>`, `ref`, `p[i]`, dot-path ve satır sonu tabanlı sözdizimi.
+- [x] Token tabanlı `aurora fmt`, `check --json` ve `fmt --check --json`.
+- [x] `aurora migrate` ile eski kaynakları v2'ye taşıma.
+- [x] Golden test harness (`tests/golden`) ve örneklerin v2'ye geçirilmesi.
+
 ---
 
 ## 3. Örnek Aurora Söz Dizimi Önizlemesi
@@ -95,34 +102,36 @@ Aurora, modern yazılım geliştiricilerinin iki ayrı dünya arasında (hızlı
 ```aurora
 // Yüksek Seviyeli Zarafet (High-Level Elegance)
 struct User {
-    id: u64,
-    name: string,
-    email: string?,
+    id: u64
+    name: string
+    email: string?
 }
 
-fn calculate_scores(numbers: [i32]) -> i32 {
-    return numbers
+def calculate_scores(numbers: [i32]) -> i32 {
+    numbers
         |> filter(|x| x > 0)
         |> map(|x| x * 2)
         |> sum()
 }
 
 // Düşük Seviyeli Güç & Performans (Low-Level Control)
-unsafe fn fast_memory_copy(dest: *mut u8, src: *const u8, count: usize) {
-    let mut i: usize = 0
-    while i < count {
-        *dest.offset(i) = *src.offset(i)
-        i += 1
+def fast_memory_copy(dest: MutPtr<u8>, src: Ptr<u8>, count: usize) {
+    raw {
+        var i: usize = 0
+        while i < count {
+            dest[i] = src[i]
+            i += 1
+        }
     }
 }
 
-fn main() {
+def main() {
     let message = "Merhaba Aurora!"
     println(message)
-    
+
     let scores = [10, -5, 20, 30]
     let total = calculate_scores(scores)
-    println("Toplam: {total}")
+    println("Toplam:", total)
 }
 ```
 

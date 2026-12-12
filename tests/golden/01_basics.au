@@ -1,0 +1,33 @@
+// Golden test: bindings, functions, blocks and implicit returns.
+
+def abs(x: i64) -> i64 {
+    if x < 0 {
+        return -x
+    }
+    x
+}
+
+def describe(flag: bool) -> string {
+    if flag {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+def main() {
+    let name = "Aurora"
+    var count = 3
+    count += 1
+
+    let label = {
+        let base = 10
+        if base > 5 {
+            "large"
+        } else {
+            "small"
+        }
+    }
+
+    println(name, count, abs(-7), describe(true), label)
+}

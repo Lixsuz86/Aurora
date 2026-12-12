@@ -1,0 +1,21 @@
+// Golden test: enums, dot variants, named payloads and match patterns.
+
+enum Shape {
+    Empty
+    Circle(f64)
+    Rect(width: i64, height: i64)
+}
+
+def area(shape: Shape) -> f64 {
+    match shape {
+        Shape.Empty => 0.0
+        Shape.Circle(radius) => radius * radius * 3.14159
+        Shape.Rect(width, height) => (width * height) as f64
+    }
+}
+
+def main() {
+    println(area(Shape.Empty))
+    println(area(Shape.Circle(2.0)))
+    println(area(Shape.Rect(width: 3, height: 5)))
+}

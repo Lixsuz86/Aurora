@@ -10,6 +10,12 @@ use aurora_ast::Span;
 pub struct Lexer<'a> {
     cursor: Cursor<'a>,
     diagnostics: Vec<Diagnostic>,
+    /// Nesting depth of `(` and `[`. Newlines inside these delimiters are not
+    /// statement terminators.
+    delimiter_depth: usize,
+    /// Whether the previous emitted token was a `Newline`. Consecutive
+    /// newlines collapse into a single token.
+    last_was_newline: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -18,6 +24,8 @@ impl<'a> Lexer<'a> {
         Self {
             cursor: Cursor::new(source),
             diagnostics: Vec::new(),
+            delimiter_depth: 0,
+            last_was_newline: false,
         }
     }
 
@@ -49,7 +57,20 @@ impl<'a> Lexer<'a> {
 
     /// Produces the next token in the stream.
     pub fn next_token(&mut self) -> Token {
-        self.skip_whitespace_and_comments();
+        let crossed_newline = self.skip_whitespace_and_comments();
+
+        if crossed_newline
+            && self.delimiter_depth == 0
+            && !self.last_was_newline
+            && !self.cursor.is_eof()
+            && !self.next_line_continues()
+        {
+            let offset = self.cursor.offset();
+            self.last_was_newline = true;
+            return Token::new(TokenKind::Newline, Span::at(offset));
+        }
+
+        self.last_was_newline = false;
 
         let start = self.cursor.offset();
         let Some(ch) = self.cursor.next_char() else {
@@ -173,12 +194,24 @@ impl<'a> Lexer<'a> {
             }
 
             // Punctuation & Delimiters
-            '(' => TokenKind::OpenParen,
-            ')' => TokenKind::CloseParen,
+            '(' => {
+                self.delimiter_depth += 1;
+                TokenKind::OpenParen
+            }
+            ')' => {
+                self.delimiter_depth = self.delimiter_depth.saturating_sub(1);
+                TokenKind::CloseParen
+            }
             '{' => TokenKind::OpenBrace,
             '}' => TokenKind::CloseBrace,
-            '[' => TokenKind::OpenBracket,
-            ']' => TokenKind::CloseBracket,
+            '[' => {
+                self.delimiter_depth += 1;
+                TokenKind::OpenBracket
+            }
+            ']' => {
+                self.delimiter_depth = self.delimiter_depth.saturating_sub(1);
+                TokenKind::CloseBracket
+            }
             ';' => TokenKind::Semicolon,
             ',' => TokenKind::Comma,
             '@' => TokenKind::At,
@@ -247,11 +280,16 @@ impl<'a> Lexer<'a> {
         Token::new(kind, Span::new(start, end))
     }
 
-    /// Skips whitespace, single-line comments, and nested multi-line block comments.
-    fn skip_whitespace_and_comments(&mut self) {
+    /// Skips whitespace, single-line comments, and nested multi-line block
+    /// comments. Returns `true` when at least one newline was crossed.
+    fn skip_whitespace_and_comments(&mut self) -> bool {
+        let mut crossed_newline = false;
         loop {
             match self.cursor.peek() {
                 Some(c) if c.is_whitespace() => {
+                    if c == '\n' {
+                        crossed_newline = true;
+                    }
                     self.cursor.next_char();
                 }
                 Some('/') if self.cursor.peek_next() == Some('/') => {
@@ -260,6 +298,7 @@ impl<'a> Lexer<'a> {
                     self.cursor.next_char();
                     while let Some(c) = self.cursor.peek() {
                         if c == '\n' {
+                            crossed_newline = true;
                             self.cursor.next_char();
                             break;
                         }
@@ -283,6 +322,7 @@ impl<'a> Lexer<'a> {
                                 self.cursor.next_char();
                                 depth -= 1;
                             }
+                            Some('\n') => crossed_newline = true,
                             Some(_) => {}
                             None => {
                                 let span = Span::new(start_comment, self.cursor.offset());
@@ -301,6 +341,17 @@ impl<'a> Lexer<'a> {
                 }
                 _ => break,
             }
+        }
+        crossed_newline
+    }
+
+    /// Returns true when the next source line begins with a continuation
+    /// marker (`.` or `|>`), which suppresses the newline terminator.
+    fn next_line_continues(&self) -> bool {
+        match self.cursor.peek() {
+            Some('.') => true,
+            Some('|') => self.cursor.peek_next() == Some('>'),
+            _ => false,
         }
     }
 
@@ -624,9 +675,9 @@ impl<'a> Lexer<'a> {
 
         match text {
             // High-Level Keywords
-            "fn" => TokenKind::Fn,
+            "def" => TokenKind::Def,
             "let" => TokenKind::Let,
-            "mut" => TokenKind::Mut,
+            "var" => TokenKind::Var,
             "const" => TokenKind::Const,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
@@ -638,18 +689,14 @@ impl<'a> Lexer<'a> {
             "break" => TokenKind::Break,
             "continue" => TokenKind::Continue,
             "return" => TokenKind::Return,
-            "yield" => TokenKind::Yield,
             "struct" => TokenKind::Struct,
             "enum" => TokenKind::Enum,
-            "trait" => TokenKind::Trait,
-            "impl" => TokenKind::Impl,
+            "protocol" => TokenKind::Protocol,
+            "extend" => TokenKind::Extend,
             "type" => TokenKind::Type,
             "use" => TokenKind::Use,
             "pub" => TokenKind::Pub,
-            "mod" => TokenKind::Mod,
             "as" => TokenKind::As,
-            "async" => TokenKind::Async,
-            "await" => TokenKind::Await,
             "self" => TokenKind::SelfValue,
             "Self" => TokenKind::SelfType,
             "true" => TokenKind::Bool(true),
@@ -657,12 +704,10 @@ impl<'a> Lexer<'a> {
             "nil" => TokenKind::Nil,
 
             // Low-Level / Systems Keywords
-            "unsafe" => TokenKind::Unsafe,
-            "static" => TokenKind::Static,
+            "raw" => TokenKind::Raw,
+            "ref" => TokenKind::Ref,
             "sizeof" => TokenKind::Sizeof,
             "alignof" => TokenKind::Alignof,
-            "volatile" => TokenKind::Volatile,
-            "union" => TokenKind::Union,
             "extern" => TokenKind::Extern,
 
             _ => TokenKind::Ident(text.to_string()),
@@ -792,20 +837,21 @@ mod tests {
 
     #[test]
     fn test_lex_systems_and_modern_operators() {
-        let code = "unsafe sizeof alignof |> ..= -> => ?? ** += <<=";
+        let code = "raw ref sizeof alignof |> ..= -> => ?? ** += <<=";
         let mut lexer = Lexer::new(code);
         let tokens = lexer.tokenize();
 
-        assert_eq!(tokens[0].kind, TokenKind::Unsafe);
-        assert_eq!(tokens[1].kind, TokenKind::Sizeof);
-        assert_eq!(tokens[2].kind, TokenKind::Alignof);
-        assert_eq!(tokens[3].kind, TokenKind::PipeGt);
-        assert_eq!(tokens[4].kind, TokenKind::DotDotEq);
-        assert_eq!(tokens[5].kind, TokenKind::Arrow);
-        assert_eq!(tokens[6].kind, TokenKind::FatArrow);
-        assert_eq!(tokens[7].kind, TokenKind::QuestionQuestion);
-        assert_eq!(tokens[8].kind, TokenKind::StarStar);
-        assert_eq!(tokens[9].kind, TokenKind::PlusEq);
-        assert_eq!(tokens[10].kind, TokenKind::ShlEq);
+        assert_eq!(tokens[0].kind, TokenKind::Raw);
+        assert_eq!(tokens[1].kind, TokenKind::Ref);
+        assert_eq!(tokens[2].kind, TokenKind::Sizeof);
+        assert_eq!(tokens[3].kind, TokenKind::Alignof);
+        assert_eq!(tokens[4].kind, TokenKind::PipeGt);
+        assert_eq!(tokens[5].kind, TokenKind::DotDotEq);
+        assert_eq!(tokens[6].kind, TokenKind::Arrow);
+        assert_eq!(tokens[7].kind, TokenKind::FatArrow);
+        assert_eq!(tokens[8].kind, TokenKind::QuestionQuestion);
+        assert_eq!(tokens[9].kind, TokenKind::StarStar);
+        assert_eq!(tokens[10].kind, TokenKind::PlusEq);
+        assert_eq!(tokens[11].kind, TokenKind::ShlEq);
     }
 }

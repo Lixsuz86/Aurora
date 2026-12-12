@@ -1,0 +1,24 @@
+// Golden test: protocols and extension implementations.
+
+protocol Describable {
+    def describe(self) -> string
+}
+
+struct Item {
+    name: string
+}
+
+extend Item: Describable {
+    def describe(self) -> string {
+        self.name
+    }
+}
+
+def show(value: Describable) -> string {
+    value.describe()
+}
+
+def main() {
+    let item = Item(name: "aurora")
+    println(show(item))
+}

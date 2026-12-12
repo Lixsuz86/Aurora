@@ -1,60 +1,60 @@
-// Generic types, trait implementations, and dynamic trait dispatch.
+// Generic types, protocol implementations, and dynamic dispatch.
 
-trait Describable {
-    fn describe(self) -> string;
+protocol Describable {
+    def describe(self) -> string
 
     // Default implementation shared by every implementor.
-    fn shout(self) -> string {
-        return self.describe() + "!";
+    def shout(self) -> string {
+        self.describe() + "!"
     }
 }
 
 struct Point<T> {
-    x: T,
-    y: T,
+    x: T
+    y: T
 }
 
-impl<T> Point<T> {
-    fn first(self) -> T {
-        return self.x;
+extend Point<T> {
+    def first(self) -> T {
+        self.x
     }
 }
 
 struct User {
-    name: string,
+    name: string
 }
 
-impl Describable for User {
-    fn describe(self) -> string {
-        return "User " + self.name;
+extend User: Describable {
+    def describe(self) -> string {
+        "User " + self.name
     }
 }
 
 struct Robot {
-    id: i64,
+    id: i64
 }
 
-impl Describable for Robot {
-    fn describe(self) -> string {
-        return "Robot #" + (self.id as string);
+extend Robot: Describable {
+    def describe(self) -> string {
+        "Robot #" + (self.id as string)
     }
 }
 
-fn make_pair<T>(a: T, b: T) -> Point<T> {
-    return Point { x: a, y: b };
+def make_pair<T>(a: T, b: T) -> Point<T> {
+    Point(x: a, y: b)
 }
 
-fn introduce(thing: Describable) -> string {
-    return thing.shout();
+def introduce(thing: Describable) -> string {
+    thing.shout()
 }
 
-fn main() {
-    let point: Point<i64> = Point { x: 3, y: 4 };
-    println("point.first() =", point.first());
+def main() {
+    let point: Point<i64> = Point(x: 3, y: 4)
+    println("point.first() =", point.first())
 
-    let pair = make_pair(10, 20);
-    println("pair sum =", pair.x + pair.y);
+    let pair = make_pair(10, 20)
+    println("pair sum =", pair.x + pair.y)
 
-    println(introduce(User { name: "Ada" }));
-    println(introduce(Robot { id: 7 }));
+    println(introduce(User(name: "Ada")))
+    println(introduce(Robot(id: 7)))
 }

@@ -1,5 +1,10 @@
 //! Aurora Source Code Formatter (aurora fmt).
+//!
+//! The formatter is token based: each code line is re-lexed and printed with
+//! canonical spacing. Indentation is derived from brace nesting, comments and
+//! string literals are preserved verbatim, and legacy semicolons are removed.
 
+use aurora_lexer::{DiagnosticLevel, Lexer, Token, TokenKind};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -8,10 +13,6 @@ use std::path::Path;
 const INDENT_WIDTH: usize = 4;
 
 /// Formats raw Aurora source code according to the canonical language style guide.
-///
-/// The formatter is line oriented: it normalizes indentation, trailing
-/// whitespace and spacing around common tokens while leaving string literals,
-/// comments and block-comment bodies untouched.
 #[must_use]
 pub fn format_source(source: &str) -> String {
     // Strip a leading UTF-8 BOM so that byte offsets and output stay clean.
@@ -46,7 +47,7 @@ pub fn format_source(source: &str) -> String {
         prev_was_empty = false;
 
         // Dedent before printing when the line starts with one or more closing
-        // braces (`}`, `};`, `} else {`, `}}`, ...).
+        // braces (`}`, `} else {`, `}}`, ...).
         let leading_closes = trimmed.chars().take_while(|&c| c == '}').count();
         indent_level = indent_level.saturating_sub(leading_closes);
 
@@ -87,25 +88,32 @@ pub fn format_source(source: &str) -> String {
     result
 }
 
-/// Normalizes spacing around operators, colons, commas and braces in a single
-/// non-comment line. The implementation works on `char` indices and never
-/// slices the original `&str` by those indices, which keeps it safe for
-/// multi-byte UTF-8 input.
+/// Formats one code line with canonical token spacing. A trailing `//` comment
+/// is preserved as-is.
 fn format_line_tokens(line: &str) -> String {
-    let mut out = String::with_capacity(line.len() + 16);
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let len = chars.len();
+    let (code, comment) = split_line_comment(line);
+    let formatted = format_code_tokens(code.trim_end());
+
+    match comment {
+        Some(comment) if formatted.is_empty() => comment.to_string(),
+        Some(comment) => format!("{formatted} {comment}"),
+        None => formatted,
+    }
+}
+
+/// Splits a line into code and an optional `//` comment, ignoring `//` inside
+/// string and char literals.
+fn split_line_comment(line: &str) -> (&str, Option<&str>) {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
     let mut in_string = false;
     let mut string_char = '"';
     let mut escaped = false;
 
-    while i < len {
-        let c = chars[i];
+    let mut i = 0;
+    while i < chars.len() {
+        let (offset, c) = chars[i];
 
-        // Track string literal boundaries to avoid modifying string contents.
         if in_string {
-            out.push(c);
             if escaped {
                 escaped = false;
             } else if c == '\\' {
@@ -120,108 +128,346 @@ fn format_line_tokens(line: &str) -> String {
         if c == '"' || c == '\'' {
             in_string = true;
             string_char = c;
-            out.push(c);
             i += 1;
             continue;
         }
 
-        // If a line comment starts, append the remainder untouched.
-        if c == '/' && i + 1 < len && chars[i + 1] == '/' {
-            out.extend(&chars[i..]);
-            break;
+        if c == '/' && i + 1 < chars.len() && chars[i + 1].1 == '/' {
+            return (&line[..offset], Some(&line[offset..]));
         }
-
-        // Commas: no space before, exactly one space after (trimmed at EOL).
-        if c == ',' {
-            trim_trailing_spaces(&mut out);
-            out.push(',');
-            out.push(' ');
-            i += 1;
-            while i < len && chars[i] == ' ' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Colons in type annotations (e.g. `x: i64`), except `::`.
-        if c == ':' && (i + 1 >= len || chars[i + 1] != ':') && (i == 0 || chars[i - 1] != ':') {
-            trim_trailing_spaces(&mut out);
-            out.push(':');
-            out.push(' ');
-            i += 1;
-            while i < len && chars[i] == ' ' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Two-character operators: `|>`, `->`, `=>`, `==`, `!=`, `<=`, `>=`,
-        // `+=`, `-=`, `*=`, `/=`, `&&`, `||`.
-        if i + 1 < len {
-            let next = chars[i + 1];
-            let pair = (c, next);
-            if matches!(
-                pair,
-                ('|' | '-' | '=', '>')
-                    | ('=' | '!' | '<' | '>' | '+' | '-' | '*' | '/', '=')
-                    | ('&', '&')
-                    | ('|', '|')
-            ) {
-                trim_trailing_spaces(&mut out);
-                out.push(' ');
-                out.push(c);
-                out.push(next);
-                out.push(' ');
-                i += 2;
-                while i < len && chars[i] == ' ' {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-
-        // Single-character binary operators: `=`, `<`, `>`.
-        if matches!(c, '=' | '<' | '>') {
-            trim_trailing_spaces(&mut out);
-            out.push(' ');
-            out.push(c);
-            out.push(' ');
-            i += 1;
-            while i < len && chars[i] == ' ' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Opening brace `{`: ensure a single space before it if preceded by content.
-        if c == '{' {
-            if !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-            out.push('{');
-            i += 1;
-            continue;
-        }
-
-        out.push(c);
         i += 1;
     }
 
-    out
+    (line, None)
 }
 
-/// Removes trailing space characters from `out`.
-fn trim_trailing_spaces(out: &mut String) {
-    while out.ends_with(' ') {
-        out.pop();
+/// Re-lexes a code fragment and prints it with canonical spacing.
+fn format_code_tokens(code: &str) -> String {
+    if code.is_empty() {
+        return String::new();
+    }
+
+    let mut lexer = Lexer::new(code);
+    let tokens = lexer.tokenize();
+    if lexer
+        .diagnostics()
+        .iter()
+        .any(|d| d.level == DiagnosticLevel::Error)
+    {
+        // Never corrupt a line that the lexer cannot understand.
+        return code.trim_end().to_string();
+    }
+
+    let mut out = String::with_capacity(code.len() + 8);
+    let mut prev: Option<&Token> = None;
+    let mut prev_prev: Option<&Token> = None;
+    let mut prev_generic = false;
+
+    let generic_open = generic_angle_flags(&tokens);
+
+    for (index, token) in tokens.iter().enumerate() {
+        if matches!(
+            token.kind,
+            TokenKind::Eof | TokenKind::Newline | TokenKind::Semicolon
+        ) {
+            continue;
+        }
+
+        let text = &code[token.span.start..token.span.end];
+        let cur_generic = generic_open[index];
+        if needs_space(prev, prev_prev, token, cur_generic, prev_generic)
+            && !out.is_empty()
+            && !out.ends_with(' ')
+        {
+            out.push(' ');
+        }
+        out.push_str(text);
+        prev_prev = prev;
+        prev = Some(token);
+        prev_generic = cur_generic;
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Marks `<`, `>`, and `>>` tokens that belong to generic argument lists.
+fn generic_angle_flags(tokens: &[Token]) -> Vec<bool> {
+    let mut flags = vec![false; tokens.len()];
+    let mut depth: usize = 0;
+
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::Lt => {
+                let prev = index.checked_sub(1).and_then(|i| tokens.get(i));
+                let next = tokens.get(index + 1);
+                let is_generic = depth > 0 || prev.is_some_and(|p| opens_generic(p, next));
+                if is_generic {
+                    flags[index] = true;
+                    depth += 1;
+                }
+            }
+            TokenKind::Gt if depth > 0 => {
+                flags[index] = true;
+                depth -= 1;
+            }
+            TokenKind::Shr if depth >= 2 => {
+                flags[index] = true;
+                depth -= 2;
+            }
+            _ => {}
+        }
+    }
+
+    flags
+}
+
+fn opens_generic(prev: &Token, next: Option<&Token>) -> bool {
+    match &prev.kind {
+        TokenKind::DoubleColon => true,
+        TokenKind::Ident(name) => {
+            starts_upper(name)
+                || next.is_some_and(|token| match &token.kind {
+                    TokenKind::Ident(next_name) => starts_upper(next_name),
+                    _ => false,
+                })
+        }
+        _ => false,
     }
 }
 
+fn starts_upper(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+}
+
+/// Decides whether `cur` should be preceded by a single space.
+fn needs_space(
+    prev: Option<&Token>,
+    prev_prev: Option<&Token>,
+    cur: &Token,
+    cur_generic: bool,
+    prev_generic: bool,
+) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    let pk = &prev.kind;
+    let ck = &cur.kind;
+
+    if cur_generic {
+        return false;
+    }
+
+    // Inside a generic argument list types follow `<` directly (no space).
+    if prev_generic
+        && matches!(
+            ck,
+            TokenKind::Ident(_)
+                | TokenKind::SelfType
+                | TokenKind::OpenParen
+                | TokenKind::OpenBracket
+        )
+    {
+        return false;
+    }
+
+    // No space before closing delimiters and separators.
+    if matches!(
+        ck,
+        TokenKind::CloseParen
+            | TokenKind::CloseBracket
+            | TokenKind::Comma
+            | TokenKind::Colon
+            | TokenKind::Dot
+            | TokenKind::DoubleColon
+            | TokenKind::Question
+            | TokenKind::DotDot
+            | TokenKind::DotDotEq
+    ) {
+        return false;
+    }
+
+    if matches!(pk, TokenKind::DotDot | TokenKind::DotDotEq) {
+        return false;
+    }
+
+    // No space after opening delimiters, dots and `@`.
+    if matches!(
+        pk,
+        TokenKind::OpenParen
+            | TokenKind::OpenBracket
+            | TokenKind::Dot
+            | TokenKind::DoubleColon
+            | TokenKind::At
+    ) {
+        return false;
+    }
+
+    if matches!(pk, TokenKind::Comma | TokenKind::Colon) {
+        return true;
+    }
+
+    if matches!(ck, TokenKind::OpenParen) {
+        return !(matches!(
+            pk,
+            TokenKind::Ident(_)
+                | TokenKind::CloseParen
+                | TokenKind::CloseBracket
+                | TokenKind::Sizeof
+                | TokenKind::Alignof
+                | TokenKind::Ref
+                | TokenKind::SelfValue
+                | TokenKind::SelfType
+        ) || prev_generic);
+    }
+
+    if matches!(ck, TokenKind::OpenBracket) {
+        return !(matches!(
+            pk,
+            TokenKind::Ident(_) | TokenKind::CloseParen | TokenKind::CloseBracket
+        ) || prev_generic);
+    }
+
+    if matches!(ck, TokenKind::OpenBrace) {
+        return !matches!(
+            pk,
+            TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket
+        );
+    }
+
+    if matches!(pk, TokenKind::OpenBrace) {
+        return !matches!(ck, TokenKind::CloseBrace);
+    }
+
+    if matches!(ck, TokenKind::CloseBrace) {
+        return !matches!(pk, TokenKind::OpenBrace);
+    }
+
+    if is_operator(ck) {
+        return true;
+    }
+
+    if is_operator(pk) {
+        return !is_prefix_operator(pk, prev_prev);
+    }
+
+    true
+}
+
+fn is_operator(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::StarStar
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::AmpEq
+            | TokenKind::PipeEq
+            | TokenKind::CaretEq
+            | TokenKind::ShlEq
+            | TokenKind::ShrEq
+            | TokenKind::Equal
+            | TokenKind::EqEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::BangEq
+            | TokenKind::AmpAmp
+            | TokenKind::PipePipe
+            | TokenKind::Ampersand
+            | TokenKind::Pipe
+            | TokenKind::Caret
+            | TokenKind::Tilde
+            | TokenKind::Shl
+            | TokenKind::Shr
+            | TokenKind::DotDot
+            | TokenKind::DotDotEq
+            | TokenKind::PipeGt
+            | TokenKind::Arrow
+            | TokenKind::FatArrow
+            | TokenKind::QuestionQuestion
+            | TokenKind::Bang
+    )
+}
+
+fn is_prefix_operator(kind: &TokenKind, before: Option<&Token>) -> bool {
+    let unary_candidate = matches!(
+        kind,
+        TokenKind::Minus
+            | TokenKind::Plus
+            | TokenKind::Bang
+            | TokenKind::Tilde
+            | TokenKind::Star
+            | TokenKind::Ampersand
+    );
+    if !unary_candidate {
+        return false;
+    }
+
+    before.is_none_or(|token| {
+        matches!(
+            token.kind,
+            TokenKind::OpenParen
+                | TokenKind::OpenBracket
+                | TokenKind::OpenBrace
+                | TokenKind::Comma
+                | TokenKind::Colon
+                | TokenKind::Equal
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::StarStar
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::PercentEq
+                | TokenKind::AmpEq
+                | TokenKind::PipeEq
+                | TokenKind::CaretEq
+                | TokenKind::ShlEq
+                | TokenKind::ShrEq
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::AmpAmp
+                | TokenKind::PipePipe
+                | TokenKind::Ampersand
+                | TokenKind::Pipe
+                | TokenKind::Caret
+                | TokenKind::DotDot
+                | TokenKind::DotDotEq
+                | TokenKind::Arrow
+                | TokenKind::FatArrow
+                | TokenKind::PipeGt
+                | TokenKind::QuestionQuestion
+                | TokenKind::Return
+                | TokenKind::Let
+                | TokenKind::Var
+                | TokenKind::In
+                | TokenKind::If
+                | TokenKind::While
+                | TokenKind::Match
+                | TokenKind::Break
+        )
+    })
+}
+
 /// Counts opening and closing braces that are part of real code on `line`.
-///
-/// Braces inside string/char literals, line comments and block comments are
-/// ignored. Block comments opened on a previous line are tracked separately by
-/// the caller; only single-line comment spans are handled here.
 fn count_code_braces(line: &str) -> (usize, usize) {
     let chars: Vec<char> = line.chars().collect();
     let mut opens = 0;
@@ -288,10 +534,6 @@ fn count_code_braces(line: &str) -> (usize, usize) {
 }
 
 /// Updates the block-comment nesting depth after scanning `line`.
-///
-/// Aurora supports nested block comments, hence the depth counter. When already
-/// inside a comment everything is plain text; otherwise string literals and
-/// `//` line comments are respected.
 fn update_block_comment_depth(mut depth: usize, line: &str) -> usize {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
@@ -379,16 +621,16 @@ mod tests {
     #[test]
     fn test_format_indentation_and_operators() {
         let unformatted = r"
-fn calculate(x:i64,y:i64)->i64{
-let mut total=x+y;
+def calculate(x:i64,y:i64)->i64{
+var total=x+y
 if total>10{
-total+=5;
+total+=5
 }
-return total;
+total
 }
 ";
 
-        let expected = "fn calculate(x: i64, y: i64) -> i64 {\n    let mut total = x+y;\n    if total > 10 {\n        total += 5;\n    }\n    return total;\n}\n";
+        let expected = "def calculate(x: i64, y: i64) -> i64 {\n    var total = x + y\n    if total > 10 {\n        total += 5\n    }\n    total\n}\n";
         let formatted = format_source(unformatted);
         assert_eq!(formatted, expected);
     }
@@ -396,18 +638,18 @@ return total;
     #[test]
     fn test_format_else_branches_keep_indentation() {
         let unformatted = r"
-fn sign(x: i64) -> i64 {
+def sign(x: i64) -> i64 {
 if x > 0 {
-return 1;
+return 1
 } else if x < 0 {
-return -1;
+return -1
 } else {
-return 0;
+return 0
 }
 }
 ";
 
-        let expected = "fn sign(x: i64) -> i64 {\n    if x > 0 {\n        return 1;\n    } else if x < 0 {\n        return -1;\n    } else {\n        return 0;\n    }\n}\n";
+        let expected = "def sign(x: i64) -> i64 {\n    if x > 0 {\n        return 1\n    } else if x < 0 {\n        return -1\n    } else {\n        return 0\n    }\n}\n";
         assert_eq!(format_source(unformatted), expected);
     }
 
@@ -419,14 +661,14 @@ return 0;
 
     #[test]
     fn test_format_strips_utf8_bom() {
-        let source = "\u{feff}fn main() {\n}\n";
-        assert_eq!(format_source(source), "fn main() {\n}\n");
+        let source = "\u{feff}def main() {\n}\n";
+        assert_eq!(format_source(source), "def main() {\n}\n");
     }
 
     #[test]
-    fn test_format_no_trailing_whitespace_after_comma() {
-        let unformatted = "struct Point {\npub x: f64,\npub y: f64,\n}\n";
-        let expected = "struct Point {\n    pub x: f64,\n    pub y: f64,\n}\n";
+    fn test_format_removes_semicolons() {
+        let unformatted = "def main() {\n    let x = 1;\n}\n";
+        let expected = "def main() {\n    let x = 1\n}\n";
         assert_eq!(format_source(unformatted), expected);
     }
 
@@ -438,9 +680,15 @@ return 0;
 
     #[test]
     fn test_format_is_idempotent() {
-        let source = "fn f(x: i64) -> i64 {\n    if x > 0 {\n        return 1;\n    } else {\n        return 0;\n    }\n}\n\n";
+        let source = "def f(x: i64) -> i64 {\n    if x > 0 {\n        return 1\n    } else {\n        return 0\n    }\n}\n\n";
         let once = format_source(source);
         let twice = format_source(&once);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn test_format_generics_and_enum_variants() {
+        let source = "def area(shape: Shape) -> f64 {\n    match shape {\n        Shape.Circle(r) => r * r\n        Shape.Empty => 0.0\n    }\n}\n";
+        assert_eq!(format_source(source), source);
     }
 }

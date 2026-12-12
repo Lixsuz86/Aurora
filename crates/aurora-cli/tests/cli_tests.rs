@@ -79,6 +79,123 @@ fn test_cli_fmt_check() {
 }
 
 #[test]
+fn test_cli_check_json_reports_success() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/01_basics.au");
+
+    let output = Command::new(bin)
+        .arg("check")
+        .arg("--json")
+        .arg(&sample)
+        .output()
+        .expect("Failed to execute aurora check --json");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"ok\":true"), "unexpected JSON: {stdout}");
+    assert!(stdout.contains("\"errors\":[]"), "unexpected JSON: {stdout}");
+}
+
+#[test]
+fn test_cli_check_json_reports_errors() {
+    let bin = get_aurora_bin();
+    let path = std::env::temp_dir().join(format!("aurora_check_json_{}.au", std::process::id()));
+    fs::write(&path, "def main() {\n    let x = \"unterminated\n}\n")
+        .expect("write temp source");
+
+    let output = Command::new(bin)
+        .arg("check")
+        .arg("--json")
+        .arg(&path)
+        .output()
+        .expect("Failed to execute aurora check --json");
+    let _ = fs::remove_file(&path);
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"ok\":false"), "unexpected JSON: {stdout}");
+    assert!(stdout.contains("\"line\":"), "unexpected JSON: {stdout}");
+}
+
+#[test]
+fn test_cli_fmt_check_json() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/02_structs.au");
+
+    let output = Command::new(bin)
+        .arg("fmt")
+        .arg("--check")
+        .arg("--json")
+        .arg(&sample)
+        .output()
+        .expect("Failed to execute aurora fmt --check --json");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"ok\":true"), "unexpected JSON: {stdout}");
+    assert!(stdout.contains("\"formatted\":true"), "unexpected JSON: {stdout}");
+}
+
+#[test]
+fn test_cli_migrate_rewrites_legacy_syntax() {
+    let bin = get_aurora_bin();
+    let path = std::env::temp_dir().join(format!("aurora_migrate_{}.au", std::process::id()));
+    fs::write(
+        &path,
+        "fn main() {\n    let mut total = 1;\n    total += 2;\n    println(total)\n}\n",
+    )
+    .expect("write legacy source");
+
+    let migrate = Command::new(bin)
+        .arg("migrate")
+        .arg(&path)
+        .output()
+        .expect("Failed to execute aurora migrate");
+    assert!(migrate.status.success());
+
+    let migrated = fs::read_to_string(&path).expect("read migrated source");
+    assert!(migrated.contains("def main()"), "migration output: {migrated}");
+    assert!(migrated.contains("var total = 1"), "migration output: {migrated}");
+    assert!(!migrated.contains("let mut"), "migration output: {migrated}");
+    assert!(!migrated.contains(';'), "migration output: {migrated}");
+
+    let check = Command::new(bin)
+        .arg("check")
+        .arg(&path)
+        .output()
+        .expect("Failed to execute aurora check after migration");
+    let _ = fs::remove_file(&path);
+    assert!(
+        check.status.success(),
+        "migrated source failed to check:\n{}{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn test_cli_migrate_check_reports_pending_work() {
+    let bin = get_aurora_bin();
+    let path = std::env::temp_dir().join(format!("aurora_migrate_check_{}.au", std::process::id()));
+    fs::write(&path, "fn main() {\n}\n").expect("write legacy source");
+
+    let output = Command::new(bin)
+        .arg("migrate")
+        .arg("--check")
+        .arg("--json")
+        .arg(&path)
+        .output()
+        .expect("Failed to execute aurora migrate --check");
+    let original = fs::read_to_string(&path).expect("read source");
+    let _ = fs::remove_file(&path);
+
+    assert!(!output.status.success());
+    assert_eq!(original, "fn main() {\n}\n", "check mode must not write");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"changed\":true"), "unexpected JSON: {stdout}");
+}
+
+#[test]
 fn test_cli_version_flag() {
     let bin = get_aurora_bin();
 

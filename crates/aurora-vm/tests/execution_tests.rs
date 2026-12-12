@@ -41,16 +41,15 @@ fn run_aurora_source(source: &str) -> (Result<Value, String>, Option<Vec<String>
 #[test]
 fn test_end_to_end_factorial_recursion() {
     let src = r"
-    fn factorial(n: i64) -> i64 {
+    def factorial(n: i64) -> i64 {
         if n <= 1 {
-            return 1;
-        } else {
-            return n * factorial(n - 1);
+            return 1
         }
+        n * factorial(n - 1)
     }
 
-    fn main() -> i64 {
-        return factorial(5);
+    def main() -> i64 {
+        factorial(5)
     }
     ";
 
@@ -61,18 +60,18 @@ fn test_end_to_end_factorial_recursion() {
 #[test]
 fn test_end_to_end_while_loop_sum() {
     let src = r"
-    fn sum_to(limit: i64) -> i64 {
-        let mut total: i64 = 0;
-        let mut i: i64 = 1;
+    def sum_to(limit: i64) -> i64 {
+        var total: i64 = 0
+        var i: i64 = 1
         while i <= limit {
-            total += i;
-            i += 1;
+            total += i
+            i += 1
         }
-        return total;
+        total
     }
 
-    fn main() -> i64 {
-        return sum_to(100);
+    def main() -> i64 {
+        sum_to(100)
     }
     ";
 
@@ -83,17 +82,17 @@ fn test_end_to_end_while_loop_sum() {
 #[test]
 fn test_end_to_end_pipeline_operator() {
     let src = r"
-    fn double(x: i64) -> i64 {
-        return x * 2;
+    def double(x: i64) -> i64 {
+        x * 2
     }
 
-    fn add_three(x: i64) -> i64 {
-        return x + 3;
+    def add_three(x: i64) -> i64 {
+        x + 3
     }
 
-    fn main() -> i64 {
-        let result: i64 = 5 |> double() |> add_three();
-        return result;
+    def main() -> i64 {
+        let result: i64 = 5 |> double() |> add_three()
+        result
     }
     ";
 
@@ -102,18 +101,20 @@ fn test_end_to_end_pipeline_operator() {
 }
 
 #[test]
-fn test_end_to_end_unsafe_pointer_operations() {
+fn test_end_to_end_pointer_operations() {
     let src = r"
-    unsafe fn test_pointers() -> i64 {
-        let ptr: *mut i64 = alloc(8);
-        *ptr = 1337;
-        let read_val: i64 = *ptr;
-        free(ptr);
-        return read_val;
+    def test_pointers() -> i64 {
+        let ptr: MutPtr<i64> = mem.alloc::<i64>(1)
+        raw {
+            ptr[0] = 1337
+            let read_val: i64 = ptr[0]
+            mem.free(ptr)
+            read_val
+        }
     }
 
-    fn main() -> i64 {
-        return unsafe { test_pointers() };
+    def main() -> i64 {
+        test_pointers()
     }
     ";
 
@@ -124,9 +125,9 @@ fn test_end_to_end_unsafe_pointer_operations() {
 #[test]
 fn test_end_to_end_array_indexing() {
     let src = r"
-    fn main() -> i64 {
-        let numbers: [i64] = [10, 20, 30, 40];
-        return numbers[2];
+    def main() -> i64 {
+        let numbers: [i64] = [10, 20, 30, 40]
+        numbers[2]
     }
     ";
 
@@ -137,9 +138,9 @@ fn test_end_to_end_array_indexing() {
 #[test]
 fn test_end_to_end_captured_stdout() {
     let src = r#"
-    fn main() {
-        println("Aurora Language Engine:", "v0.1.0");
-        print("Status:", "Operational");
+    def main() {
+        println("Aurora Language Engine:", "v0.1.0")
+        print("Status:", "Operational")
     }
     "#;
 
@@ -154,12 +155,12 @@ fn test_end_to_end_captured_stdout() {
 #[test]
 fn test_end_to_end_for_range_loop() {
     let src = r"
-    fn main() -> i64 {
-        let mut sum: i64 = 0;
+    def main() -> i64 {
+        var sum: i64 = 0
         for i in 1..=10 {
-            sum += i;
+            sum += i
         }
-        return sum;
+        sum
     }
     ";
 
@@ -170,8 +171,8 @@ fn test_end_to_end_for_range_loop() {
 #[test]
 fn test_end_to_end_power_operator() {
     let src = r"
-    fn main() -> i64 {
-        return 2 ** 10;
+    def main() -> i64 {
+        2 ** 10
     }
     ";
 
@@ -182,8 +183,8 @@ fn test_end_to_end_power_operator() {
 #[test]
 fn test_end_to_end_power_float() {
     let src = r"
-    fn main() -> f64 {
-        return 2.0 ** 0.5;
+    def main() -> f64 {
+        2.0 ** 0.5
     }
     ";
 
@@ -197,12 +198,12 @@ fn test_end_to_end_power_float() {
 #[test]
 fn test_end_to_end_null_coalescing() {
     let src = r"
-    fn main() -> i64 {
-        let empty = nil;
-        let present = 5;
-        assert_eq(empty ?? 42, 42);
-        assert_eq(present ?? 42, 5);
-        return empty ?? 7;
+    def main() -> i64 {
+        let empty = nil
+        let present = 5
+        assert_eq(empty ?? 42, 42)
+        assert_eq(present ?? 42, 5)
+        empty ?? 7
     }
     ";
 
@@ -213,12 +214,12 @@ fn test_end_to_end_null_coalescing() {
 #[test]
 fn test_end_to_end_runtime_casts() {
     let src = r#"
-    fn main() -> f64 {
-        let ratio = (7 as f64) / 2;
-        assert_eq(3.9 as i64, 3);
-        assert_eq('A' as i64, 65);
-        assert_eq(65 as string, "65");
-        return ratio;
+    def main() -> f64 {
+        let ratio = (7 as f64) / 2
+        assert_eq(3.9 as i64, 3)
+        assert_eq('A' as i64, 65)
+        assert_eq(65 as string, "65")
+        ratio
     }
     "#;
 
@@ -229,16 +230,16 @@ fn test_end_to_end_runtime_casts() {
 #[test]
 fn test_end_to_end_match_statement() {
     let src = r"
-    fn classify(x: i64) -> i64 {
-        return match x {
-            1 => 100,
-            2 => 200,
-            _ => 999,
-        };
+    def classify(x: i64) -> i64 {
+        match x {
+            1 => 100
+            2 => 200
+            _ => 999
+        }
     }
 
-    fn main() -> i64 {
-        return classify(2);
+    def main() -> i64 {
+        classify(2)
     }
     ";
 
@@ -250,26 +251,26 @@ fn test_end_to_end_match_statement() {
 fn test_end_to_end_struct_literals_and_methods() {
     let src = r"
     struct Point {
-        x: i64,
-        y: i64,
+        x: i64
+        y: i64
     }
 
-    impl Point {
-        fn sum(self) -> i64 {
-            return self.x + self.y;
+    extend Point {
+        def sum(self) -> i64 {
+            self.x + self.y
         }
 
-        fn scaled(self, factor: i64) -> i64 {
-            return self.x * factor;
+        def scaled(self, factor: i64) -> i64 {
+            self.x * factor
         }
     }
 
-    fn main() -> i64 {
-        let p = Point { x: 3, y: 4 };
-        assert_eq(p.x, 3);
-        assert_eq(p.sum(), 7);
-        assert_eq(p.scaled(10), 30);
-        return p.sum() + p.scaled(2);
+    def main() -> i64 {
+        let p = Point(x: 3, y: 4)
+        assert_eq(p.x, 3)
+        assert_eq(p.sum(), 7)
+        assert_eq(p.scaled(10), 30)
+        p.sum() + p.scaled(2)
     }
     ";
 
@@ -281,26 +282,26 @@ fn test_end_to_end_struct_literals_and_methods() {
 fn test_end_to_end_enum_construction_and_destructuring() {
     let src = r"
     enum Shape {
-        Empty,
-        Circle(f64),
-        Rect { width: i64, height: i64 },
+        Empty
+        Circle(f64)
+        Rect(width: i64, height: i64)
     }
 
-    fn area(shape: Shape) -> f64 {
-        return match shape {
-            Shape::Empty => 0.0,
-            Shape::Circle(radius) => radius * radius * 3.0,
-            Shape::Rect { width, height } => (width * height) as f64,
-        };
+    def area(shape: Shape) -> f64 {
+        match shape {
+            Shape.Empty => 0.0
+            Shape.Circle(radius) => radius * radius * 3.0
+            Shape.Rect(width, height) => (width * height) as f64
+        }
     }
 
-    fn main() -> f64 {
-        let empty = Shape::Empty;
-        let circle = Shape::Circle(2.0);
-        let rect = Shape::Rect { width: 3, height: 5 };
-        assert_eq(area(empty), 0.0);
-        assert_eq(area(circle), 12.0);
-        return area(rect);
+    def main() -> f64 {
+        let empty = Shape.Empty
+        let circle = Shape.Circle(2.0)
+        let rect = Shape.Rect(width: 3, height: 5)
+        assert_eq(area(empty), 0.0)
+        assert_eq(area(circle), 12.0)
+        area(rect)
     }
     ";
 
@@ -312,13 +313,13 @@ fn test_end_to_end_enum_construction_and_destructuring() {
 fn test_end_to_end_struct_field_assignment() {
     let src = r"
     struct Counter {
-        value: i64,
+        value: i64
     }
 
-    fn main() -> i64 {
-        let mut counter = Counter { value: 1 };
-        counter.value = counter.value + 41;
-        return counter.value;
+    def main() -> i64 {
+        var counter = Counter(value: 1)
+        counter.value = counter.value + 41
+        counter.value
     }
     ";
 
@@ -330,33 +331,33 @@ fn test_end_to_end_struct_field_assignment() {
 fn test_end_to_end_generics() {
     let src = r"
     struct Pair<T> {
-        first: T,
-        second: T,
+        first: T
+        second: T
     }
 
-    impl<T> Pair<T> {
-        fn first_value(self) -> T {
-            return self.first;
+    extend Pair<T> {
+        def first_value(self) -> T {
+            self.first
         }
     }
 
     enum Holder<T> {
-        Empty,
-        Value(T),
+        Empty
+        Value(T)
     }
 
-    fn pair_up<T>(a: T, b: T) -> Pair<T> {
-        return Pair { first: a, second: b };
+    def pair_up<T>(a: T, b: T) -> Pair<T> {
+        Pair(first: a, second: b)
     }
 
-    fn main() -> i64 {
-        let pair: Pair<i64> = pair_up(4, 5);
-        let holder: Holder<i64> = Holder::Value(9);
+    def main() -> i64 {
+        let pair: Pair<i64> = pair_up(4, 5)
+        let holder: Holder<i64> = Holder.Value(9)
         let payload = match holder {
-            Holder::Value(value) => value,
-            Holder::Empty => 0,
-        };
-        return pair.first_value() + payload;
+            Holder.Value(value) => value
+            Holder.Empty => 0
+        }
+        pair.first_value() + payload
     }
     ";
 
@@ -368,13 +369,13 @@ fn test_end_to_end_generics() {
 fn test_end_to_end_nested_generics() {
     let src = r"
     struct Box<T> {
-        value: T,
+        value: T
     }
 
-    fn main() -> i64 {
-        let inner = Box { value: 20 };
-        let outer: Box<Box<i64>> = Box { value: inner };
-        return outer.value.value + 22;
+    def main() -> i64 {
+        let inner = Box(value: 20)
+        let outer: Box<Box<i64>> = Box(value: inner)
+        outer.value.value + 22
     }
     ";
 
@@ -383,47 +384,48 @@ fn test_end_to_end_nested_generics() {
 }
 
 #[test]
-fn test_end_to_end_traits_and_default_methods() {
+fn test_end_to_end_protocols_and_default_methods() {
     let src = r#"
-    trait Greeter {
-        fn name(self) -> string;
-        fn greet(self) -> string {
-            return "Hello, " + self.name();
+    protocol Greeter {
+        def name(self) -> string
+
+        def greet(self) -> string {
+            "Hello, " + self.name()
         }
     }
 
     struct English {
-        name: string,
+        name: string
     }
 
     struct Spanish {
-        name: string,
+        name: string
     }
 
-    impl Greeter for English {
-        fn name(self) -> string {
-            return self.name;
+    extend English: Greeter {
+        def name(self) -> string {
+            self.name
         }
 
-        fn greet(self) -> string {
-            return "Hi, " + self.name + "!";
-        }
-    }
-
-    impl Greeter for Spanish {
-        fn name(self) -> string {
-            return self.name;
+        def greet(self) -> string {
+            "Hi, " + self.name + "!"
         }
     }
 
-    fn welcome(person: Greeter) -> string {
-        return person.greet();
+    extend Spanish: Greeter {
+        def name(self) -> string {
+            self.name
+        }
     }
 
-    fn main() -> string {
-        let ada = English { name: "Ada" };
-        let luis = Spanish { name: "Luis" };
-        return welcome(ada) + " " + welcome(luis);
+    def welcome(person: Greeter) -> string {
+        person.greet()
+    }
+
+    def main() -> string {
+        let ada = English(name: "Ada")
+        let luis = Spanish(name: "Luis")
+        welcome(ada) + " " + welcome(luis)
     }
     "#;
 

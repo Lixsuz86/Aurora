@@ -1,0 +1,12 @@
+// Golden test: raw memory, explicit pointers and pointer indexing.
+
+def main() {
+    let ptr = mem.alloc::<i64>(4)
+    raw {
+        ptr[0] = 11
+        ptr[1] = 22
+        let first = ptr[0]
+        println(first + ptr[1])
+        mem.free(ptr)
+    }
+}

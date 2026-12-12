@@ -1,0 +1,11 @@
+// Golden test: generic functions and explicit generic calls.
+
+def identity<T>(value: T) -> T {
+    value
+}
+
+def main() {
+    let number = identity::<i64>(42)
+    let text = identity::<string>("aurora")
+    println(number, text)
+}
