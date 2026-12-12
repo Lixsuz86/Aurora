@@ -68,6 +68,12 @@ pub enum Commands {
         emit_llvm: bool,
     },
 
+    /// Lower a source file to typed MIR and print it
+    Mir {
+        /// Source file path (*.au)
+        file: PathBuf,
+    },
+
     /// Check syntax and types without executing
     Check {
         /// Source file path (*.au)

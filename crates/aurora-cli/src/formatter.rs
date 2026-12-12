@@ -600,9 +600,13 @@ fn update_block_comment_depth(mut depth: usize, line: &str) -> usize {
 /// Returns `Ok(true)` if already formatted (or formatted successfully), `Ok(false)` if check failed.
 pub fn format_file(path: &Path, check_only: bool) -> io::Result<bool> {
     let content = fs::read_to_string(path)?;
-    let formatted = format_source(&content);
+    // The formatter always emits LF. Treat CRLF input as formatted when its
+    // normalized form is canonical so Windows checkouts pass `fmt --check`.
+    let uses_crlf = content.contains("\r\n");
+    let normalized = content.replace("\r\n", "\n");
+    let formatted = format_source(&normalized);
 
-    if content == formatted {
+    if normalized == formatted {
         return Ok(true);
     }
 
@@ -610,7 +614,12 @@ pub fn format_file(path: &Path, check_only: bool) -> io::Result<bool> {
         return Ok(false);
     }
 
-    fs::write(path, formatted)?;
+    let output = if uses_crlf {
+        formatted.replace('\n', "\r\n")
+    } else {
+        formatted
+    };
+    fs::write(path, output)?;
     Ok(true)
 }
 

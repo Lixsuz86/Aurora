@@ -5,6 +5,7 @@ members = [
     "crates/aurora-lexer",
     "crates/aurora-parser",
     "crates/aurora-sema",
+    "crates/aurora-mir",
     "crates/aurora-vm",
     "crates/aurora-codegen",
     "crates/aurora-cli",
@@ -25,6 +26,7 @@ aurora-ast = { path = "crates/aurora-ast", version = "0.1.0" }
 aurora-lexer = { path = "crates/aurora-lexer", version = "0.1.0" }
 aurora-parser = { path = "crates/aurora-parser", version = "0.1.0" }
 aurora-sema = { path = "crates/aurora-sema", version = "0.1.0" }
+aurora-mir = { path = "crates/aurora-mir", version = "0.1.0" }
 aurora-vm = { path = "crates/aurora-vm", version = "0.1.0" }
 aurora-codegen = { path = "crates/aurora-codegen", version = "0.1.0" }
 

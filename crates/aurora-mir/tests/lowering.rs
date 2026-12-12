@@ -1,0 +1,295 @@
+//! Integration tests for AST to MIR lowering and verification.
+
+use aurora_ast::Span;
+use aurora_lexer::Lexer;
+use aurora_mir::{
+    lower_program, print_module, verify_module, BasicBlock, Constant, Function, LocalDecl, MirType,
+    Module, Operand, Place, Rvalue, Statement, Terminator,
+};
+use aurora_parser::Parser;
+
+fn parse(source: &str) -> aurora_ast::Program {
+    let mut lexer = Lexer::new(source);
+    let tokens = lexer.tokenize();
+    let mut parser = Parser::new(tokens);
+    parser.parse_program().expect("source should parse")
+}
+
+fn lower_ok(source: &str) -> Module {
+    let program = parse(source);
+    let module = lower_program(&program).expect("lowering should succeed");
+    verify_module(&module).expect("lowered MIR should verify");
+    module
+}
+
+#[test]
+fn lowers_bindings_arithmetic_and_calls() {
+    let module = lower_ok(
+        r#"
+def abs(x: i64) -> i64 {
+    if x < 0 {
+        return -x
+    }
+    x
+}
+
+def main() {
+    let name = "Aurora"
+    var count = 3
+    count += 1
+    println(name, count, abs(-7))
+}
+"#,
+    );
+
+    let abs = module.function("abs").expect("abs should be lowered");
+    assert_eq!(abs.return_ty, MirType::i64());
+    assert_eq!(abs.params.len(), 1);
+    assert_eq!(abs.local_ty(abs.params[0]), MirType::i64());
+    assert!(abs.blocks.len() >= 4);
+    assert!(abs.blocks.iter().all(|block| block.terminator.is_some()));
+
+    let main = module.function("main").expect("main should be lowered");
+    let count = main
+        .locals
+        .iter()
+        .find(|local| local.name == "count")
+        .expect("count local");
+    assert!(count.mutable);
+    assert_eq!(count.ty, MirType::i64());
+
+    let text = print_module(&module);
+    assert!(text.contains("def abs(_0: i64) -> i64"), "{text}");
+    assert!(text.contains("def main("), "{text}");
+    assert!(text.contains("call abs("), "{text}");
+    assert!(text.contains("if _"), "{text}");
+}
+
+#[test]
+fn lowers_for_while_and_loop_values() {
+    let module = lower_ok(
+        r"
+def main() {
+    var total = 0
+    for n in 1..4 {
+        total += n
+    }
+
+    var i = 0
+    while i < 3 {
+        i += 1
+    }
+
+    let answer = loop {
+        break 42
+    }
+
+    println(total, i, answer)
+}
+",
+    );
+
+    let main = module.function("main").expect("main should be lowered");
+    let answer = main
+        .locals
+        .iter()
+        .find(|local| local.name == "answer")
+        .expect("answer local");
+    assert_eq!(answer.ty, MirType::i64());
+
+    let text = print_module(&module);
+    assert!(text.contains("call println("), "{text}");
+    assert!(text.contains("goto -> bb"), "{text}");
+}
+
+#[test]
+fn lowers_structs_constructors_and_methods() {
+    let module = lower_ok(
+        r"
+struct Point {
+    x: i64
+    y: i64
+}
+
+extend Point {
+    def sum(self) -> i64 {
+        self.x + self.y
+    }
+}
+
+def main() {
+    let p = Point(x: 3, y: 4)
+    println(p.sum())
+}
+",
+    );
+
+    let point = module.struct_def("Point").expect("Point definition");
+    assert_eq!(point.fields.len(), 2);
+    assert_eq!(point.fields[0].ty, MirType::i64());
+
+    let method = module
+        .function("Point.sum")
+        .expect("extension method should be lowered");
+    assert_eq!(method.return_ty, MirType::i64());
+    assert_eq!(
+        method.local_ty(method.params[0]),
+        MirType::Struct("Point".into())
+    );
+
+    let main = module.function("main").expect("main should be lowered");
+    assert!(main
+        .blocks
+        .iter()
+        .any(|block| block.statements.iter().any(|statement| matches!(
+            statement,
+            Statement::Assign {
+                value: Rvalue::Aggregate { .. },
+                ..
+            }
+        ))));
+
+    let text = print_module(&module);
+    assert!(text.contains("struct Point {"), "{text}");
+    assert!(text.contains("call _0.sum()"), "{text}");
+}
+
+#[test]
+fn lowers_enum_variants() {
+    let module = lower_ok(
+        r"
+enum Shape {
+    Empty
+    Circle(f64)
+    Rect(width: i64, height: i64)
+}
+
+def main() {
+    let unit = Shape.Empty
+    let circle = Shape.Circle(2.0)
+    let rect = Shape.Rect(width: 3, height: 5)
+    println(unit, circle, rect)
+}
+",
+    );
+
+    let shape = module.enum_def("Shape").expect("Shape definition");
+    assert_eq!(shape.variants.len(), 3);
+
+    let main = module.function("main").expect("main should be lowered");
+    for name in ["unit", "circle", "rect"] {
+        let local = main
+            .locals
+            .iter()
+            .find(|local| local.name == name)
+            .expect("variant local");
+        assert_eq!(local.ty, MirType::Enum("Shape".into()));
+    }
+
+    let text = print_module(&module);
+    assert!(text.contains("variant Shape.Empty()"), "{text}");
+    assert!(text.contains("variant Shape.Circle("), "{text}");
+    assert!(text.contains("variant Shape.Rect("), "{text}");
+}
+
+#[test]
+fn reports_unsupported_match() {
+    let program = parse(
+        r"
+def main() {
+    let value = match 1 {
+        _ => 2
+    }
+    println(value)
+}
+",
+    );
+
+    let errors = lower_program(&program).expect_err("match is not lowered yet");
+    assert!(
+        errors.iter().any(|error| error.message.contains("match")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn reports_break_outside_loop() {
+    let program = parse(
+        r"
+def main() {
+    break 1
+}
+",
+    );
+
+    let errors = lower_program(&program).expect_err("break outside a loop is invalid");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("outside of a loop")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn verifier_rejects_type_mismatch() {
+    let module = Module {
+        functions: vec![Function {
+            name: "bad".into(),
+            params: Vec::new(),
+            return_ty: MirType::Unit,
+            locals: vec![LocalDecl {
+                name: "flag".into(),
+                ty: MirType::Bool,
+                mutable: false,
+                is_param: false,
+            }],
+            blocks: vec![BasicBlock {
+                statements: vec![Statement::Assign {
+                    span: Span::default(),
+                    place: Place::local(0),
+                    value: Rvalue::Use(Operand::Const(Constant::Int(1))),
+                }],
+                terminator: Some(Terminator::Return(None)),
+            }],
+            entry: 0,
+            is_public: false,
+        }],
+        ..Module::default()
+    };
+
+    let errors = verify_module(&module).expect_err("type mismatch must be rejected");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("cannot assign")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn verifier_rejects_missing_terminator() {
+    let module = Module {
+        functions: vec![Function {
+            name: "bad".into(),
+            params: Vec::new(),
+            return_ty: MirType::Unit,
+            locals: Vec::new(),
+            blocks: vec![BasicBlock {
+                statements: Vec::new(),
+                terminator: None,
+            }],
+            entry: 0,
+            is_public: false,
+        }],
+        ..Module::default()
+    };
+
+    let errors = verify_module(&module).expect_err("missing terminator must be rejected");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("no terminator")),
+        "{errors:?}"
+    );
+}

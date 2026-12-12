@@ -135,3 +135,42 @@ def main() {
 }
 ```
 
+---
+
+## 4. Backend Hattı: P1 — Tipli MIR
+
+A0–A6 sözdizimi çalışması tamamlandı. Backend çalışması, iki yolun (VM ve
+native) aynı tipli temsili paylaşması için MIR ile başlar.
+
+### P1.1 MIR çekirdeği
+- [x] `aurora-mir` crate'i: tipli local'ler, basic block CFG, açık
+  terminator'lar ve `Place` / `Operand` / `Rvalue` modeli.
+- [x] `MirType` çözümlemesi: primitives, pointer, optional, array, tuple,
+  range, struct ve enum.
+- [x] Metinsel MIR yazıcısı (`print_module`, `print_function`).
+- [x] Yapısal/tip doğrulayıcı (`verify_module`).
+- [x] `aurora mir <file.au>` CLI komutu ve entegrasyon testi.
+
+### P1.2 AST → MIR indirgemesi
+- [x] Fonksiyonlar, `let`/`var`/`const`, blok kapsamı ve erken `return`.
+- [x] Aritmetik, karşılaştırma, bit işlemleri, kısa devreli mantık.
+- [x] `if`/`else`, `while`, range tabanlı `for`, `loop`,
+  `break`/`continue`.
+- [x] Fonksiyon/metot/modül çağrıları.
+- [x] Struct, enum, tuple, array, range aggregate'leri ve `ref`.
+- [ ] `match` ve lambda indirgemesi.
+- [ ] Dizi iterasyonu ve destructuring.
+
+### P1.3 MIR → LLVM
+- [ ] MIR→LLVM IR indirgemesi.
+- [ ] `aurora aot` yolunu MIR üzerinden çalıştırma.
+- [ ] VM ile native arasında diferansiyel testler.
+- [ ] MIR `mem2reg` ve temel sadeleştirmeler.
+
+### P2 — Kendi x86-64 backend'i
+- [ ] Aynı MIR üzerinden instruction selection.
+- [ ] Linear-scan register allocation.
+- [ ] Assembly/object üretimi ve linker entegrasyonu.
+
+> Ayrıntılar: [`docs/mir.md`](docs/mir.md)
+

@@ -80,9 +80,10 @@ aurora migrate --check src/  # yalnızca raporla
 * `crates/aurora-lexer`: Sıfır kopyalı (zero-copy), UTF-8 destekli tokenizasyon motoru.
 * `crates/aurora-parser`: Pratt algoritması tabanlı öncelik denetimli söz dizimi ayrıştırıcısı.
 * `crates/aurora-sema`: Semantik analiz, tip çıkarımı ve hiyerarşik sembol tablosu.
+* `crates/aurora-mir`: Tipli ara temsil (MIR): basic block CFG, tipli local'ler, aggregate kurulumu, doğrulayıcı ve metin yazıcı. AST→MIR indirgemesi P1 kapsamında çekirdek dili kapsar.
 * `crates/aurora-vm`: Komut kümesi (Bytecode OpCodes), yüksek performanslı sanal makine, standart kütüphane (`stdlib`) ve C ABI/FFI katmanı (`ffi`).
 * `crates/aurora-codegen`: Aurora IR'den LLVM IR üreten native AOT backend'i ve C ABI runtime'ı.
-* `crates/aurora-cli`: `aurora` komut satırı arayüzü (`run`, `build`, `aot`, `check`, `fmt`, `migrate`, `repl`) ve `--json` çıktı modu.
+* `crates/aurora-cli`: `aurora` komut satırı arayüzü (`run`, `build`, `aot`, `mir`, `check`, `fmt`, `migrate`, `repl`) ve `--json` çıktı modu.
 
 ---
 
@@ -106,6 +107,9 @@ cargo run -p aurora-cli -- --help
 # Sözdizimi ve tip denetimi (makine okunabilir JSON ile)
 cargo run -p aurora-cli -- check --json examples/fibonacci.au
 
+# Tipli MIR'i indirge ve doğrula
+cargo run -p aurora-cli -- mir examples/fibonacci.au
+
 # Biçimlendirme ve biçim denetimi
 cargo run -p aurora-cli -- fmt examples/fibonacci.au
 cargo run -p aurora-cli -- fmt --check --json examples/fibonacci.au
@@ -126,5 +130,6 @@ cargo run -p aurora-cli -- aot examples/fibonacci.au --emit-llvm
 ## Yol Haritası ve Kurallar
 
 * Detaylı aşamalar ve fazlar için: [`ROADMAP.md`](ROADMAP.md)
+* Tipli MIR modeli ve P1 backend hattı için: [`docs/mir.md`](docs/mir.md)
 * Geliştirme ilkeleri ve yapay zeka standartları için: [`AI_RULES.md`](AI_RULES.md)
 

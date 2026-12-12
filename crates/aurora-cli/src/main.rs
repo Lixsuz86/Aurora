@@ -40,6 +40,7 @@ fn main() {
             lto,
             emit_llvm,
         ),
+        Some(Commands::Mir { file }) => mir_file(&file),
         Some(Commands::Check { file, json }) => check_file(&file, json),
         Some(Commands::Fmt {
             files,
@@ -399,6 +400,77 @@ fn aot_file(
         }
         Err(err) => {
             eprintln!("Native compilation failed: {err}");
+            1
+        }
+    }
+}
+
+fn mir_file(path: &Path) -> i32 {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("Error reading '{}': {err}", path.display());
+            return 1;
+        }
+    };
+
+    let file_id = aurora_ast::FileId(0);
+    let source_file = aurora_ast::SourceFile::new(
+        file_id,
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        &source,
+        Some(path.to_path_buf()),
+    );
+
+    let mut lexer = aurora_lexer::Lexer::new(&source);
+    let tokens = lexer.tokenize();
+    let mut lex_errors = false;
+    for diagnostic in lexer.diagnostics() {
+        eprint!("{}", diagnostic.render(&source_file));
+        if diagnostic.level == aurora_lexer::DiagnosticLevel::Error {
+            lex_errors = true;
+        }
+    }
+    if lex_errors {
+        eprintln!("MIR lowering aborted due to lexical errors.");
+        return 1;
+    }
+
+    let mut parser = aurora_parser::Parser::new(tokens);
+    let program = match parser.parse_program() {
+        Ok(program) => program,
+        Err(err) => {
+            eprintln!("Parse error: {err}");
+            return 1;
+        }
+    };
+
+    let mut analyzer = aurora_sema::SemanticAnalyzer::new();
+    if let Err(errors) = analyzer.analyze_program(&program) {
+        for error in &errors {
+            eprint!("{}", error.to_diagnostic().render(&source_file));
+        }
+        eprintln!("MIR lowering aborted due to semantic errors.");
+        return 1;
+    }
+
+    match aurora_mir::lower_program(&program) {
+        Ok(module) => {
+            if let Err(errors) = aurora_mir::verify_module(&module) {
+                eprintln!("MIR verification failed:");
+                for error in errors {
+                    eprintln!("  {error}");
+                }
+                return 1;
+            }
+            print!("{module}");
+            0
+        }
+        Err(errors) => {
+            eprintln!("MIR lowering failed:");
+            for error in errors {
+                eprintln!("  {error}");
+            }
             1
         }
     }

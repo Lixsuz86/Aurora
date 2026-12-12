@@ -1,0 +1,125 @@
+# Aurora MIR (P1)
+
+MIR, Aurora'nın semantik analiz ile kod üretimi arasındaki **tipli ara
+temsilidir**. Amaç, her backend'in kaynak tiplerini yeniden tahmin etmesini
+önlemek ve VM ile native yolların aynı program temsili üzerinde çalışmasını
+sağlamaktır.
+
+## Neden MIR?
+
+Önceki hat doğrudan iki yola ayrılıyordu:
+
+```
+AST -> bytecode VM
+AST -> bytecode -> LLVM IR
+```
+
+Sema tipleri yalnızca doğrulama sırasında kullanıyor, sonucu dışarı
+vermiyordu. MIR bu bilgiyi kalıcı hale getirir:
+
+- her local açık bir `MirType` taşır,
+- her ifade tipli bir `Rvalue` üretir,
+- kontrol akışı basic block'lara ve açık terminator'lara ayrılır,
+- struct/enum/tuple/array kurulumu `Aggregate` olarak temsil edilir.
+
+## Model
+
+```
+Module
+  structs: [StructDef]
+  enums:   [EnumDef]
+  functions: [Function]
+
+Function
+  params:    [LocalId]
+  return_ty: MirType
+  locals:    [LocalDecl { name, ty, mutable, is_param }]
+  blocks:    [BasicBlock]
+  entry:     BlockId
+
+BasicBlock
+  statements: [Statement::Assign { place, value }]
+  terminator: Goto | If | SwitchInt | Return | Unreachable
+
+Place
+  local + projections (.field, [index], .*)
+```
+
+MIR başlangıçta **slot tabanlıdır**: SSA/phi yoktur. Her atama bir `Place`'e
+yazar, her okuma `Operand::Copy` ile kopyalar. `mem2reg` benzeri bir geçiş
+temsil oturduktan sonra eklenebilir.
+
+## İndirgeme kapsamı (P1 ilk dilim)
+
+Şu an AST→MIR indirgemesi şunları kapsar:
+
+- `def`, parametreler, dönüş tipi, erken `return`
+- `let` / `var` / `const`, blok kapsamı ve gölgeleme
+- tamsayı, float, bool, string, char ve nil sabitleri
+- aritmetik, karşılaştırma, bit işlemleri, `**`, `??`
+- kısa devreli `&&` / `||`
+- `if` / `else`, blok değerleri, `while`, `for` (range), `loop`,
+  `break` / `continue`
+- fonksiyon çağrıları, modül çağrıları (`math.sqrt`), metot çağrıları
+- `struct` kurulumu, alan erişimi, `extend` metotları
+- `enum` unit/tuple/struct varyantları
+- dizi/tuple/range aggregate'leri, `as` cast, `sizeof` / `alignof`
+- `ref` / `ref mut` ve pointer indeksleme/projeksiyonları
+
+Henüz indirgenmeyenler açık `LowerError` üretir:
+
+- `match` (ilk dilimde planlı olarak sonraki adım)
+- lambda'lar
+- dizi/destructuring tabanlı `for` (yalnızca range destekleniyor)
+
+## Doğrulayıcı
+
+`aurora_mir::verify_module` şunları denetler:
+
+- entry ve branch hedeflerinin geçerliliği,
+- her basic block'un bir terminator ile bitmesi,
+- local ve projeksiyon geçerliliği,
+- atama, dönüş değeri ve `if` koşulu tipleri,
+- struct alan sayısı/tipleri ve enum varyant varlığı.
+
+`Unknown` tipi hoşgörülüdür; çözülemeyen stdlib imzaları yanlış pozitif
+üretmez. Somut tip uyuşmazlıkları hata olarak raporlanır.
+
+## Kullanım
+
+```bash
+cargo run -p aurora-cli -- mir examples/fibonacci.au
+```
+
+Komut dosyayı lexer/parser/sema'dan geçirir, MIR'e indirger, doğrular ve
+metinsel MIR'i stdout'a yazar:
+
+```text
+def abs(_0: i64) -> i64 {
+    locals {
+        _0: i64 (param);
+        _1: i64 (mut);
+    }
+    bb0:
+        _2 = _0 < 0
+        if _2 then -> bb1 else -> bb2
+    bb1:
+        _3 = -_0
+        return _3
+    bb2:
+        _1 = _0
+        return _1
+}
+```
+
+## Sonraki adım
+
+P1'in devamı:
+
+1. MIR→LLVM indirgemesi; `aurora aot` yolunu MIR üzerinden çalıştırmak.
+2. VM ve native için diferansiyel testler (aynı program, aynı çıktı).
+3. `match`, lambda ve dizi iterasyonu indirgemesi.
+4. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
+
+Kendi x86-64 backend'i (P2), MIR oturduktan sonra aynı temsil üzerinden
+başlayacaktır.

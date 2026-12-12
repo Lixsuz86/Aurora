@@ -1,0 +1,1969 @@
+//! AST to MIR lowering.
+//!
+//! The first P1 slice covers the core language: functions, bindings, primitive
+//! arithmetic, control flow, ranges, calls, structs and enum construction. A
+//! construct that is not lowered yet produces a `LowerError` instead of a
+//! silently wrong program.
+
+use crate::mir::{
+    AggregateKind, BasicBlock, BinOp, BlockId, Callee, Constant, EnumDef, Field, Function,
+    LocalDecl, LocalId, Module, Operand, Place, Projection, Rvalue, Statement, StructDef,
+    Terminator, UnOp, VariantDef, VariantKind, VariantShape,
+};
+use crate::types::{mir_type_from_name, MirType};
+use aurora_ast::{
+    AssignOp, BinaryOp, Block, CallArg, Expr, ExprKind, FunctionDecl, Ident, ItemKind, Literal,
+    Pattern, PatternKind, Program, Stmt, StmtKind, TypeExpr, TypeExprKind, UnaryOp,
+};
+use std::collections::HashMap;
+use std::fmt;
+
+/// An error produced while lowering an AST into MIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerError {
+    pub message: String,
+    pub span: aurora_ast::Span,
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}..{}: {}",
+            self.span.start, self.span.end, self.message
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FnSig {
+    params: Vec<MirType>,
+    ret: MirType,
+}
+
+#[derive(Debug, Clone)]
+struct MethodSig {
+    target: String,
+    name: String,
+    sig: FnSig,
+}
+
+#[derive(Debug, Default)]
+struct Signatures {
+    functions: HashMap<String, FnSig>,
+    methods: Vec<MethodSig>,
+    structs: Vec<StructDef>,
+    enums: Vec<EnumDef>,
+}
+
+impl Signatures {
+    fn collect(program: &Program) -> Self {
+        let mut signatures = Self::default();
+
+        // Definitions first so function signatures can refer to struct and
+        // enum names collected in the same pass.
+        for item in &program.items {
+            match &item.kind {
+                ItemKind::Struct(decl) => {
+                    let params = type_param_names(&decl.type_params);
+                    let fields = decl
+                        .fields
+                        .iter()
+                        .map(|field| Field {
+                            name: field.name.name.clone(),
+                            ty: resolve_type_expr(&field.ty, &params),
+                        })
+                        .collect();
+                    signatures.structs.push(StructDef {
+                        name: decl.name.name.clone(),
+                        fields,
+                    });
+                }
+                ItemKind::Enum(decl) => {
+                    let params = type_param_names(&decl.type_params);
+                    let variants = decl
+                        .variants
+                        .iter()
+                        .map(|variant| {
+                            use aurora_ast::EnumVariantKind;
+                            let kind = match &variant.kind {
+                                EnumVariantKind::Unit => VariantKind::Unit,
+                                EnumVariantKind::Tuple(types) => VariantKind::Tuple(
+                                    types
+                                        .iter()
+                                        .map(|ty| resolve_type_expr(ty, &params))
+                                        .collect(),
+                                ),
+                                EnumVariantKind::Struct(fields) => VariantKind::Struct(
+                                    fields
+                                        .iter()
+                                        .map(|field| Field {
+                                            name: field.name.name.clone(),
+                                            ty: resolve_type_expr(&field.ty, &params),
+                                        })
+                                        .collect(),
+                                ),
+                            };
+                            VariantDef {
+                                name: variant.name.name.clone(),
+                                kind,
+                            }
+                        })
+                        .collect();
+                    signatures.enums.push(EnumDef {
+                        name: decl.name.name.clone(),
+                        variants,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for item in &program.items {
+            match &item.kind {
+                ItemKind::Function(decl) => {
+                    signatures
+                        .functions
+                        .insert(decl.name.name.clone(), function_signature(decl));
+                }
+                ItemKind::Impl(decl) => {
+                    let Some(target) = type_expr_name(&decl.target_type) else {
+                        continue;
+                    };
+                    for method in &decl.methods {
+                        signatures.methods.push(MethodSig {
+                            target: target.clone(),
+                            name: method.name.name.clone(),
+                            sig: function_signature(method),
+                        });
+                    }
+                }
+                ItemKind::ExternBlock(block) => {
+                    for function in &block.functions {
+                        signatures.functions.insert(
+                            function.name.name.clone(),
+                            FnSig {
+                                params: function
+                                    .params
+                                    .iter()
+                                    .map(|param| resolve_type_expr(&param.type_annotation, &[]))
+                                    .collect(),
+                                ret: function
+                                    .return_type
+                                    .as_ref()
+                                    .map_or(MirType::Unit, |ty| resolve_type_expr(ty, &[])),
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        signatures
+    }
+
+    fn function_return(&self, name: &str) -> Option<MirType> {
+        self.functions.get(name).map(|sig| sig.ret.clone())
+    }
+
+    fn function_signature(&self, name: &str) -> Option<&FnSig> {
+        self.functions.get(name)
+    }
+
+    fn method_signature(&self, receiver: &MirType, name: &str) -> Option<&FnSig> {
+        if let Some(target) = type_name_of_mir(receiver) {
+            if let Some(method) = self
+                .methods
+                .iter()
+                .find(|method| method.target == target && method.name == name)
+            {
+                return Some(&method.sig);
+            }
+        }
+
+        let mut matches = self.methods.iter().filter(|method| method.name == name);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            None
+        } else {
+            Some(&first.sig)
+        }
+    }
+
+    fn method_return(&self, receiver: &MirType, name: &str) -> Option<MirType> {
+        self.method_signature(receiver, name)
+            .map(|sig| sig.ret.clone())
+    }
+
+    fn field_ty(&self, struct_name: &str, field: &str) -> Option<MirType> {
+        self.structs
+            .iter()
+            .find(|item| item.name == struct_name)
+            .and_then(|item| item.fields.iter().find(|candidate| candidate.name == field))
+            .map(|field| field.ty.clone())
+    }
+
+    fn enum_variant(&self, enum_name: &str, variant: &str) -> Option<&VariantDef> {
+        self.enums
+            .iter()
+            .find(|item| item.name == enum_name)?
+            .variant(variant)
+    }
+
+    fn builtin_return(name: &str) -> Option<MirType> {
+        match name {
+            "println" | "print" | "assert" | "panic" | "exit" => Some(MirType::Unit),
+            "math.sqrt" | "math.pow" | "math.pi" | "math.floor" | "math.ceil" => {
+                Some(MirType::f64())
+            }
+            "str.trim" | "str.upper" | "str.lower" | "str.replace" | "str.join" => {
+                Some(MirType::String)
+            }
+            "array.len" | "str.len" | "map.len" | "set.len" | "channel.len" => Some(MirType::i64()),
+            _ => None,
+        }
+    }
+}
+
+fn type_param_names(params: &[aurora_ast::TypeParam]) -> Vec<String> {
+    params.iter().map(|param| param.name.name.clone()).collect()
+}
+
+fn function_signature(decl: &FunctionDecl) -> FnSig {
+    let params = type_param_names(&decl.type_params);
+    FnSig {
+        params: decl
+            .params
+            .iter()
+            .map(|param| resolve_type_expr(&param.type_annotation, &params))
+            .collect(),
+        ret: decl
+            .return_type
+            .as_ref()
+            .map_or(MirType::Unit, |ty| resolve_type_expr(ty, &params)),
+    }
+}
+
+fn resolve_type_expr(ty: &TypeExpr, type_params: &[String]) -> MirType {
+    match &ty.kind {
+        TypeExprKind::Named(name) => {
+            if type_params.iter().any(|param| param == &name.name) {
+                MirType::Unknown
+            } else {
+                mir_type_from_name(&name.name)
+            }
+        }
+        TypeExprKind::Generic { name, args } => {
+            if type_params.iter().any(|param| param == &name.name) {
+                return MirType::Unknown;
+            }
+            match name.name.as_str() {
+                "Ptr" | "MutPtr" => {
+                    let inner = args
+                        .first()
+                        .map_or(MirType::Unknown, |ty| resolve_type_expr(ty, type_params));
+                    MirType::Ptr {
+                        inner: Box::new(inner),
+                        mutable: name.name == "MutPtr",
+                    }
+                }
+                "Option" => MirType::Optional(Box::new(
+                    args.first()
+                        .map_or(MirType::Unknown, |ty| resolve_type_expr(ty, type_params)),
+                )),
+                other => MirType::Struct(other.to_string()),
+            }
+        }
+        TypeExprKind::Pointer { inner, is_mutable }
+        | TypeExprKind::Reference { inner, is_mutable } => MirType::Ptr {
+            inner: Box::new(resolve_type_expr(inner, type_params)),
+            mutable: *is_mutable,
+        },
+        TypeExprKind::Optional(inner) => {
+            MirType::Optional(Box::new(resolve_type_expr(inner, type_params)))
+        }
+        TypeExprKind::Array { element, size } => MirType::Array {
+            element: Box::new(resolve_type_expr(element, type_params)),
+            size: *size,
+        },
+        TypeExprKind::Tuple(items) if items.is_empty() => MirType::Unit,
+        TypeExprKind::Tuple(items) => MirType::Tuple(
+            items
+                .iter()
+                .map(|item| resolve_type_expr(item, type_params))
+                .collect(),
+        ),
+        TypeExprKind::Function { .. } => MirType::Unknown,
+        TypeExprKind::Unit => MirType::Unit,
+    }
+}
+
+fn type_expr_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Named(name) | TypeExprKind::Generic { name, .. } => Some(name.name.clone()),
+        _ => None,
+    }
+}
+
+fn type_name_of_mir(ty: &MirType) -> Option<&str> {
+    match ty {
+        MirType::Struct(name) | MirType::Enum(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Lowers a whole program into typed MIR.
+///
+/// # Errors
+///
+/// Returns every lowering error found in the program. Functions that lower
+/// successfully are still included in the returned module only when the whole
+/// program has no errors.
+pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
+    let signatures = Signatures::collect(program);
+    let mut module = Module {
+        functions: Vec::new(),
+        structs: signatures.structs.clone(),
+        enums: signatures.enums.clone(),
+    };
+    let mut errors = Vec::new();
+
+    for item in &program.items {
+        match &item.kind {
+            ItemKind::Function(decl) => {
+                if decl.has_body {
+                    module.functions.push(lower_function(
+                        &decl.name.name,
+                        decl,
+                        &signatures,
+                        &mut errors,
+                    ));
+                }
+            }
+            ItemKind::Impl(decl) => {
+                let Some(target) = type_expr_name(&decl.target_type) else {
+                    errors.push(LowerError {
+                        message: "cannot lower an impl block for this target type".to_string(),
+                        span: item.span,
+                    });
+                    continue;
+                };
+                for method in &decl.methods {
+                    if method.has_body {
+                        let name = format!("{target}.{}", method.name.name);
+                        module.functions.push(lower_function(
+                            &name,
+                            method,
+                            &signatures,
+                            &mut errors,
+                        ));
+                    }
+                }
+            }
+            ItemKind::Trait(decl) => {
+                for method in &decl.methods {
+                    if method.has_body {
+                        let name = format!("{}.{}", decl.name.name, method.name.name);
+                        module.functions.push(lower_function(
+                            &name,
+                            method,
+                            &signatures,
+                            &mut errors,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !program.statements.is_empty() {
+        if module
+            .functions
+            .iter()
+            .any(|function| function.name == "main")
+        {
+            errors.push(LowerError {
+                message: "top-level statements cannot be combined with an explicit `main`"
+                    .to_string(),
+                span: program.statements[0].span,
+            });
+        } else {
+            let span = program
+                .statements
+                .last()
+                .map_or(aurora_ast::Span::default(), |stmt| stmt.span);
+            let decl = FunctionDecl {
+                name: Ident::new("main", span),
+                type_params: Vec::new(),
+                params: Vec::new(),
+                return_type: None,
+                body: Block {
+                    statements: program.statements.clone(),
+                    span,
+                },
+                is_unsafe: false,
+                is_pub: false,
+                is_async: false,
+                has_body: true,
+            };
+            module
+                .functions
+                .push(lower_function("main", &decl, &signatures, &mut errors));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(module)
+    } else {
+        Err(errors)
+    }
+}
+
+fn lower_function(
+    name: &str,
+    decl: &FunctionDecl,
+    signatures: &Signatures,
+    errors: &mut Vec<LowerError>,
+) -> Function {
+    let mut lowerer = FunctionLowerer::new(name, decl, signatures, errors);
+    lowerer.lower();
+    lowerer.finish()
+}
+
+#[derive(Debug, Clone)]
+struct LoopContext {
+    continue_block: BlockId,
+    break_block: BlockId,
+    result: Option<Place>,
+    result_ty: MirType,
+}
+
+struct FunctionLowerer<'a> {
+    name: String,
+    is_public: bool,
+    body: &'a Block,
+    return_ty: MirType,
+    params: Vec<LocalId>,
+    locals: Vec<LocalDecl>,
+    blocks: Vec<BasicBlock>,
+    current: BlockId,
+    scopes: Vec<HashMap<String, LocalId>>,
+    loops: Vec<LoopContext>,
+    signatures: &'a Signatures,
+    errors: &'a mut Vec<LowerError>,
+}
+
+impl<'a> FunctionLowerer<'a> {
+    fn new(
+        name: &str,
+        decl: &'a FunctionDecl,
+        signatures: &'a Signatures,
+        errors: &'a mut Vec<LowerError>,
+    ) -> Self {
+        let type_params = type_param_names(&decl.type_params);
+        let mut this = Self {
+            name: name.to_string(),
+            is_public: decl.is_pub,
+            body: &decl.body,
+            return_ty: decl
+                .return_type
+                .as_ref()
+                .map_or(MirType::Unit, |ty| resolve_type_expr(ty, &type_params)),
+            params: Vec::new(),
+            locals: Vec::new(),
+            blocks: vec![BasicBlock {
+                statements: Vec::new(),
+                terminator: None,
+            }],
+            current: 0,
+            scopes: vec![HashMap::new()],
+            loops: Vec::new(),
+            signatures,
+            errors,
+        };
+
+        for param in &decl.params {
+            let ty = resolve_type_expr(&param.type_annotation, &type_params);
+            let local = this.new_local(param.name.name.clone(), ty, false);
+            this.locals[local].is_param = true;
+            this.params.push(local);
+            this.declare(&param.name.name, local);
+        }
+
+        this
+    }
+
+    fn lower(&mut self) {
+        let body = self.body;
+        let return_place = if self.return_ty.is_unit() {
+            None
+        } else {
+            let local = self.new_local("return", self.return_ty.clone(), true);
+            Some(Place::local(local))
+        };
+
+        self.lower_block_into(body, return_place.as_ref());
+
+        if !self.is_terminated() {
+            let terminator = match return_place {
+                Some(place) => Terminator::Return(Some(Operand::Copy(place))),
+                None => Terminator::Return(None),
+            };
+            self.terminate(terminator);
+        }
+    }
+
+    fn finish(mut self) -> Function {
+        for block in &mut self.blocks {
+            if block.terminator.is_none() {
+                block.terminator = Some(Terminator::Unreachable);
+            }
+        }
+
+        Function {
+            name: self.name,
+            params: self.params,
+            return_ty: self.return_ty,
+            locals: self.locals,
+            blocks: self.blocks,
+            entry: 0,
+            is_public: self.is_public,
+        }
+    }
+
+    fn error(&mut self, span: aurora_ast::Span, message: impl Into<String>) {
+        self.errors.push(LowerError {
+            message: message.into(),
+            span,
+        });
+    }
+
+    fn new_local(&mut self, name: impl Into<String>, ty: MirType, mutable: bool) -> LocalId {
+        let local = self.locals.len();
+        self.locals.push(LocalDecl {
+            name: name.into(),
+            ty,
+            mutable,
+            is_param: false,
+        });
+        local
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn declare(&mut self, name: &str, local: LocalId) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), local);
+        }
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        let id = self.blocks.len();
+        self.blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: None,
+        });
+        id
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.blocks
+            .get(self.current)
+            .is_some_and(BasicBlock::is_terminated)
+    }
+
+    fn ensure_open_block(&mut self) {
+        if self.is_terminated() {
+            self.current = self.new_block();
+        }
+    }
+
+    fn emit(&mut self, statement: Statement) {
+        self.ensure_open_block();
+        if let Some(block) = self.blocks.get_mut(self.current) {
+            block.statements.push(statement);
+        }
+    }
+
+    fn terminate(&mut self, terminator: Terminator) {
+        if let Some(block) = self.blocks.get_mut(self.current) {
+            if block.terminator.is_none() {
+                block.terminator = Some(terminator);
+            }
+        }
+    }
+
+    fn goto(&mut self, target: BlockId) {
+        if !self.is_terminated() {
+            self.terminate(Terminator::Goto(target));
+        }
+    }
+
+    fn assign(&mut self, span: aurora_ast::Span, place: Place, value: Rvalue) {
+        self.emit(Statement::Assign { span, place, value });
+    }
+
+    fn assign_use(&mut self, span: aurora_ast::Span, place: Place, operand: Operand) {
+        if !matches!(&operand, Operand::Copy(source) if *source == place) {
+            self.assign(span, place, Rvalue::Use(operand));
+        }
+    }
+
+    fn temp(&mut self, name: impl Into<String>, ty: MirType) -> Place {
+        let local = self.new_local(name, ty, false);
+        Place::local(local)
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) {
+        self.ensure_open_block();
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                type_annotation,
+                initializer,
+                is_mutable,
+            } => {
+                let ty = if let Some(annotation) = type_annotation {
+                    let type_params = Vec::new();
+                    resolve_type_expr(annotation, &type_params)
+                } else {
+                    initializer
+                        .as_ref()
+                        .map_or(MirType::Unit, |expr| self.type_of_expr(expr))
+                };
+                let local = self.new_local(name.name.clone(), ty, *is_mutable);
+                self.declare(&name.name, local);
+                if let Some(initializer) = initializer {
+                    self.lower_expr(initializer, Place::local(local));
+                } else if *is_mutable {
+                    // Uninitialized mutable locals are allowed by the grammar;
+                    // MIR keeps the slot and later branches may assign it.
+                }
+            }
+            StmtKind::Const {
+                name,
+                type_annotation,
+                initializer,
+            } => {
+                let ty = type_annotation.as_ref().map_or_else(
+                    || self.type_of_expr(initializer),
+                    |annotation| resolve_type_expr(annotation, &[]),
+                );
+                let local = self.new_local(name.name.clone(), ty, false);
+                self.declare(&name.name, local);
+                self.lower_expr(initializer, Place::local(local));
+            }
+            StmtKind::Return(value) => {
+                let operand = value
+                    .as_ref()
+                    .map(|expr| self.lower_operand(expr, self.return_ty.clone()));
+                self.terminate(Terminator::Return(operand));
+            }
+            StmtKind::Expr(expr) => {
+                let ty = self.type_of_expr(expr);
+                if ty == MirType::Never {
+                    self.lower_expr_discard(expr);
+                } else {
+                    let place = self.temp("stmt", ty);
+                    self.lower_expr(expr, place);
+                }
+            }
+            StmtKind::Item(_) => {}
+        }
+    }
+
+    fn lower_expr_discard(&mut self, expr: &Expr) {
+        let ty = self.type_of_expr(expr);
+        let place = self.temp("discard", ty);
+        self.lower_expr(expr, place);
+    }
+
+    fn lower_block_into(&mut self, block: &Block, dest: Option<&Place>) {
+        self.push_scope();
+        let count = block.statements.len();
+
+        for (index, stmt) in block.statements.iter().enumerate() {
+            let is_last = index + 1 == count;
+            if is_last {
+                if let StmtKind::Expr(expr) = &stmt.kind {
+                    match dest {
+                        Some(place) => self.lower_expr(expr, (*place).clone()),
+                        None => self.lower_expr_discard(expr),
+                    }
+                    self.pop_scope();
+                    return;
+                }
+            }
+
+            self.lower_stmt(stmt);
+        }
+
+        self.pop_scope();
+    }
+
+    fn lower_expr(&mut self, expr: &Expr, dest: Place) {
+        match &expr.kind {
+            ExprKind::Literal(literal) => {
+                self.assign_use(
+                    expr.span,
+                    dest,
+                    Operand::Const(constant_from_literal(literal)),
+                );
+            }
+            ExprKind::Variable(name) => {
+                if let Some(local) = self.lookup_local(&name.name) {
+                    self.assign_use(expr.span, dest, Operand::Copy(Place::local(local)));
+                } else {
+                    self.error(expr.span, format!("unknown local `{}`", name.name));
+                }
+            }
+            ExprKind::Path(path) => {
+                if let Some((enum_name, variant)) = self.enum_variant_path(path) {
+                    let shape = self
+                        .signatures
+                        .enum_variant(&enum_name, &variant)
+                        .map_or(VariantShape::Unit, |variant| variant.kind.shape());
+                    self.assign(
+                        expr.span,
+                        dest,
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::EnumVariant {
+                                enum_name,
+                                variant,
+                                shape,
+                            },
+                            fields: Vec::new(),
+                        },
+                    );
+                } else {
+                    self.error(
+                        expr.span,
+                        format!(
+                            "`{}` is not a value in this context",
+                            path.iter()
+                                .map(|part| part.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        ),
+                    );
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                self.lower_binary(expr, *op, left, right, dest);
+            }
+            ExprKind::Unary { op, operand } => {
+                self.lower_unary(expr, *op, operand, dest);
+            }
+            ExprKind::Assignment { target, op, value } => {
+                self.lower_assignment(expr, target, *op, value, dest);
+            }
+            ExprKind::Call { callee, args } => {
+                self.lower_call(expr, callee, args, dest);
+            }
+            ExprKind::TypeApply { callee, .. } => {
+                self.lower_expr(callee, dest);
+            }
+            ExprKind::MemberAccess { .. } | ExprKind::Index { .. } => {
+                if let Some(place) = self.lower_place(expr) {
+                    self.assign_use(expr.span, dest, Operand::Copy(place));
+                } else {
+                    self.error(expr.span, "expression is not a place");
+                }
+            }
+            ExprKind::Array(items) => {
+                let element_ty = items
+                    .first()
+                    .map_or(MirType::Unknown, |item| self.type_of_expr(item));
+                let mut fields = Vec::with_capacity(items.len());
+                for item in items {
+                    fields.push(self.lower_operand(item, element_ty.clone()));
+                }
+                self.assign(
+                    expr.span,
+                    dest,
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Array,
+                        fields,
+                    },
+                );
+            }
+            ExprKind::Tuple(items) => {
+                let types = items
+                    .iter()
+                    .map(|item| self.type_of_expr(item))
+                    .collect::<Vec<_>>();
+                let mut fields = Vec::with_capacity(items.len());
+                for (item, ty) in items.iter().zip(types) {
+                    fields.push(self.lower_operand(item, ty));
+                }
+                self.assign(
+                    expr.span,
+                    dest,
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Tuple,
+                        fields,
+                    },
+                );
+            }
+            ExprKind::StructLiteral { path, fields } => {
+                self.lower_struct_literal(expr, path, fields, dest);
+            }
+            ExprKind::Block(block) | ExprKind::RawBlock(block) => {
+                self.lower_block_expr(block, &dest);
+            }
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.lower_if(expr, condition, then_branch, else_branch.as_deref(), dest);
+            }
+            ExprKind::Match { .. } => {
+                self.error(expr.span, "`match` lowering is not implemented yet");
+            }
+            ExprKind::While { condition, body } => {
+                self.lower_while(expr, condition, body);
+            }
+            ExprKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                self.lower_for(expr, pattern, iter, body);
+            }
+            ExprKind::Loop { body } => {
+                self.lower_loop(expr, body, dest);
+            }
+            ExprKind::Break(value) => {
+                self.lower_break(expr, value.as_deref());
+            }
+            ExprKind::Continue => {
+                if let Some(context) = self.loops.last() {
+                    let target = context.continue_block;
+                    self.terminate(Terminator::Goto(target));
+                } else {
+                    self.error(expr.span, "`continue` outside of a loop");
+                }
+            }
+            ExprKind::Return(value) => {
+                let operand = value
+                    .as_deref()
+                    .map(|expr| self.lower_operand(expr, self.return_ty.clone()));
+                self.terminate(Terminator::Return(operand));
+            }
+            ExprKind::Lambda { .. } => {
+                self.error(expr.span, "lambda lowering is not implemented yet");
+            }
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let element_ty = start
+                    .as_deref()
+                    .map(|expr| self.type_of_expr(expr))
+                    .or_else(|| end.as_deref().map(|expr| self.type_of_expr(expr)))
+                    .unwrap_or_else(MirType::i64);
+                let mut fields = Vec::new();
+                fields.push(
+                    start
+                        .as_deref()
+                        .map_or(Operand::Const(Constant::Nil), |expr| {
+                            self.lower_operand(expr, element_ty.clone())
+                        }),
+                );
+                fields.push(
+                    end.as_deref()
+                        .map_or(Operand::Const(Constant::Nil), |expr| {
+                            self.lower_operand(expr, element_ty.clone())
+                        }),
+                );
+                if *inclusive {
+                    fields.push(Operand::Const(Constant::Bool(true)));
+                }
+                self.assign(
+                    expr.span,
+                    dest,
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Range,
+                        fields,
+                    },
+                );
+            }
+            ExprKind::Cast {
+                expr: value,
+                target_type,
+            } => {
+                let operand = self.lower_operand(value, self.type_of_expr(value));
+                let target = resolve_type_expr(target_type, &[]);
+                self.assign(expr.span, dest, Rvalue::Cast { operand, target });
+            }
+            ExprKind::Sizeof(ty) => {
+                let ty = resolve_type_expr(ty, &[]);
+                self.assign(expr.span, dest, Rvalue::SizeOf(ty));
+            }
+            ExprKind::Alignof(ty) => {
+                let ty = resolve_type_expr(ty, &[]);
+                self.assign(expr.span, dest, Rvalue::AlignOf(ty));
+            }
+        }
+    }
+
+    fn lower_block_expr(&mut self, block: &Block, dest: &Place) {
+        let ty = self.type_of_block(block);
+        let dest_ty = self.type_of_place(dest);
+        if dest_ty.is_unit() && !ty.is_unit() && ty != MirType::Never {
+            let temp = self.temp("block", ty);
+            self.lower_block_into(block, Some(&temp));
+        } else {
+            self.lower_block_into(block, Some(dest));
+        }
+    }
+
+    fn lower_binary(&mut self, expr: &Expr, op: BinaryOp, left: &Expr, right: &Expr, dest: Place) {
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                self.lower_logical(expr.span, left, right, op == BinaryOp::And, dest);
+            }
+            BinaryOp::Pipe => {
+                let call = match &right.kind {
+                    ExprKind::Call { callee, args } => {
+                        let mut piped = Vec::with_capacity(args.len() + 1);
+                        piped.push(CallArg::positional((*left).clone()));
+                        piped.extend(args.iter().cloned());
+                        Expr::new(
+                            ExprKind::Call {
+                                callee: callee.clone(),
+                                args: piped,
+                            },
+                            right.span,
+                        )
+                    }
+                    _ => Expr::new(
+                        ExprKind::Call {
+                            callee: Box::new((*right).clone()),
+                            args: vec![CallArg::positional((*left).clone())],
+                        },
+                        expr.span,
+                    ),
+                };
+                self.lower_expr(&call, dest);
+            }
+            _ => {
+                let left_ty = self.type_of_expr(left);
+                let right_ty = self.type_of_expr(right);
+                let operand_ty = MirType::promote_numeric(&left_ty, &right_ty);
+                let left_operand = self.lower_operand(left, operand_ty.clone());
+                let right_operand = self.lower_operand(right, operand_ty);
+                if let Some(op) = binary_op(op) {
+                    self.assign(
+                        expr.span,
+                        dest,
+                        Rvalue::Binary {
+                            op,
+                            left: left_operand,
+                            right: right_operand,
+                        },
+                    );
+                } else {
+                    self.error(
+                        expr.span,
+                        format!("operator `{op}` is not supported in MIR"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn lower_logical(
+        &mut self,
+        span: aurora_ast::Span,
+        left: &Expr,
+        right: &Expr,
+        is_and: bool,
+        dest: Place,
+    ) {
+        let left_operand = self.lower_operand(left, MirType::Bool);
+        self.assign_use(span, dest.clone(), left_operand.clone());
+
+        let rhs_block = self.new_block();
+        let end_block = self.new_block();
+        let (then_block, else_block) = if is_and {
+            (rhs_block, end_block)
+        } else {
+            (end_block, rhs_block)
+        };
+        self.terminate(Terminator::If {
+            cond: left_operand,
+            then_block,
+            else_block,
+        });
+
+        self.current = rhs_block;
+        let right_operand = self.lower_operand(right, MirType::Bool);
+        self.assign_use(span, dest, right_operand);
+        self.goto(end_block);
+
+        self.current = end_block;
+    }
+
+    fn lower_unary(&mut self, expr: &Expr, op: UnaryOp, operand: &Expr, dest: Place) {
+        match op {
+            UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot => {
+                let operand_ty = self.type_of_expr(operand);
+                let value = self.lower_operand(operand, operand_ty);
+                let op = match op {
+                    UnaryOp::Neg => UnOp::Neg,
+                    UnaryOp::Not => UnOp::Not,
+                    UnaryOp::BitNot => UnOp::BitNot,
+                    _ => unreachable!(),
+                };
+                self.assign(expr.span, dest, Rvalue::Unary { op, operand: value });
+            }
+            UnaryOp::Deref => {
+                if let Some(place) = self.lower_place(expr) {
+                    self.assign_use(expr.span, dest, Operand::Copy(place));
+                } else {
+                    let value = self.lower_operand(operand, self.type_of_expr(operand));
+                    self.assign(
+                        expr.span,
+                        dest,
+                        Rvalue::Unary {
+                            op: UnOp::Deref,
+                            operand: value,
+                        },
+                    );
+                }
+            }
+            UnaryOp::AddressOf | UnaryOp::AddressOfMut => {
+                if let Some(place) = self.lower_place(operand) {
+                    self.assign(
+                        expr.span,
+                        dest,
+                        Rvalue::AddressOf {
+                            place,
+                            mutable: op == UnaryOp::AddressOfMut,
+                        },
+                    );
+                } else {
+                    self.error(expr.span, "`ref` expects a place expression");
+                }
+            }
+        }
+    }
+
+    fn lower_assignment(
+        &mut self,
+        expr: &Expr,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+        _dest: Place,
+    ) {
+        let Some(place) = self.lower_place(target) else {
+            self.error(target.span, "assignment target is not a place");
+            return;
+        };
+        let place_ty = self.type_of_place(&place);
+        let value_operand = self.lower_operand(value, place_ty.clone());
+
+        if op == AssignOp::Assign {
+            self.assign(expr.span, place, Rvalue::Use(value_operand));
+        } else if let Some(bin_op) = assign_op(op) {
+            self.assign(
+                expr.span,
+                place.clone(),
+                Rvalue::Binary {
+                    op: bin_op,
+                    left: Operand::Copy(place.clone()),
+                    right: value_operand,
+                },
+            );
+        } else {
+            self.error(expr.span, "unsupported compound assignment operator");
+        }
+    }
+
+    fn lower_if(
+        &mut self,
+        expr: &Expr,
+        condition: &Expr,
+        then_branch: &Block,
+        else_branch: Option<&Expr>,
+        dest: Place,
+    ) {
+        let cond = self.lower_operand(condition, MirType::Bool);
+        let result_ty = self.type_of_expr(expr);
+        let dest_is_unit = self.type_of_place(&dest).is_unit();
+        let has_value = else_branch.is_some() && !result_ty.is_unit();
+        let result_place = if has_value {
+            Some(self.temp("if_result", result_ty))
+        } else {
+            None
+        };
+
+        let then_block = self.new_block();
+        let else_block = self.new_block();
+        let join_block = self.new_block();
+
+        self.terminate(Terminator::If {
+            cond,
+            then_block,
+            else_block,
+        });
+
+        self.current = then_block;
+        self.lower_block_into(then_branch, result_place.as_ref());
+        self.goto(join_block);
+
+        self.current = else_block;
+        if let Some(else_expr) = else_branch {
+            match &result_place {
+                Some(place) => self.lower_expr(else_expr, place.clone()),
+                None => self.lower_expr_discard(else_expr),
+            }
+        }
+        self.goto(join_block);
+
+        self.current = join_block;
+        if let Some(place) = result_place {
+            if !dest_is_unit {
+                self.assign_use(expr.span, dest, Operand::Copy(place));
+            }
+        }
+    }
+
+    fn lower_while(&mut self, _expr: &Expr, condition: &Expr, body: &Block) {
+        let condition_block = self.new_block();
+        let body_block = self.new_block();
+        let exit_block = self.new_block();
+
+        self.goto(condition_block);
+        self.current = condition_block;
+        let cond = self.lower_operand(condition, MirType::Bool);
+        self.terminate(Terminator::If {
+            cond,
+            then_block: body_block,
+            else_block: exit_block,
+        });
+
+        self.current = body_block;
+        self.loops.push(LoopContext {
+            continue_block: condition_block,
+            break_block: exit_block,
+            result: None,
+            result_ty: MirType::Unit,
+        });
+        self.lower_block_into(body, None);
+        self.loops.pop();
+        self.goto(condition_block);
+
+        self.current = exit_block;
+    }
+
+    fn lower_for(&mut self, expr: &Expr, pattern: &Pattern, iter: &Expr, body: &Block) {
+        let ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &iter.kind
+        else {
+            self.error(
+                iter.span,
+                "only range iteration is supported by MIR lowering for now",
+            );
+            return;
+        };
+
+        let element_ty = start
+            .as_deref()
+            .map(|expr| self.type_of_expr(expr))
+            .or_else(|| end.as_deref().map(|expr| self.type_of_expr(expr)))
+            .unwrap_or_else(MirType::i64);
+
+        let start_operand = start
+            .as_deref()
+            .map_or(Operand::Const(Constant::Int(0)), |expr| {
+                self.lower_operand(expr, element_ty.clone())
+            });
+        let end_operand = if let Some(expr) = end.as_deref() {
+            self.lower_operand(expr, element_ty.clone())
+        } else {
+            self.error(
+                iter.span,
+                "open-ended ranges are not supported by MIR lowering",
+            );
+            Operand::Const(Constant::Int(0))
+        };
+
+        let name = match &pattern.kind {
+            PatternKind::Variable(name) => name.name.clone(),
+            PatternKind::Wildcard => "_for".to_string(),
+            _ => {
+                self.error(
+                    pattern.span,
+                    "destructuring patterns are not supported by MIR lowering",
+                );
+                "_for".to_string()
+            }
+        };
+
+        self.push_scope();
+        let variable = self.new_local(name.clone(), element_ty, true);
+        self.declare(&name, variable);
+        self.assign(
+            expr.span,
+            Place::local(variable),
+            Rvalue::Use(start_operand),
+        );
+
+        let condition_block = self.new_block();
+        let body_block = self.new_block();
+        let increment_block = self.new_block();
+        let exit_block = self.new_block();
+
+        self.goto(condition_block);
+        self.current = condition_block;
+        let condition_local = self.new_local("for_cond", MirType::Bool, false);
+        let comparison = if *inclusive { BinOp::Le } else { BinOp::Lt };
+        self.assign(
+            expr.span,
+            Place::local(condition_local),
+            Rvalue::Binary {
+                op: comparison,
+                left: Operand::local(variable),
+                right: end_operand,
+            },
+        );
+        self.terminate(Terminator::If {
+            cond: Operand::local(condition_local),
+            then_block: body_block,
+            else_block: exit_block,
+        });
+
+        self.current = body_block;
+        self.loops.push(LoopContext {
+            continue_block: increment_block,
+            break_block: exit_block,
+            result: None,
+            result_ty: MirType::Unit,
+        });
+        self.lower_block_into(body, None);
+        self.loops.pop();
+        self.goto(increment_block);
+
+        self.current = increment_block;
+        self.assign(
+            expr.span,
+            Place::local(variable),
+            Rvalue::Binary {
+                op: BinOp::Add,
+                left: Operand::local(variable),
+                right: Operand::Const(Constant::Int(1)),
+            },
+        );
+        self.goto(condition_block);
+
+        self.current = exit_block;
+        self.pop_scope();
+    }
+
+    fn lower_loop(&mut self, expr: &Expr, body: &Block, dest: Place) {
+        let break_ty = self.break_value_type(body);
+        let dest_is_unit = self.type_of_place(&dest).is_unit();
+        let result_place = if break_ty.is_unit() {
+            None
+        } else {
+            Some(self.temp("loop_value", break_ty.clone()))
+        };
+
+        let body_block = self.new_block();
+        let exit_block = self.new_block();
+        self.goto(body_block);
+        self.current = body_block;
+
+        self.loops.push(LoopContext {
+            continue_block: body_block,
+            break_block: exit_block,
+            result: result_place.clone(),
+            result_ty: break_ty,
+        });
+        self.lower_block_into(body, None);
+        self.loops.pop();
+        self.goto(body_block);
+
+        self.current = exit_block;
+        if let Some(place) = result_place {
+            if !dest_is_unit {
+                self.assign_use(expr.span, dest, Operand::Copy(place));
+            }
+        }
+    }
+
+    fn lower_break(&mut self, expr: &Expr, value: Option<&Expr>) {
+        let Some(context) = self.loops.last().cloned() else {
+            self.error(expr.span, "`break` outside of a loop");
+            return;
+        };
+
+        if let Some(value) = value {
+            if let Some(result) = &context.result {
+                let operand = self.lower_operand(value, context.result_ty.clone());
+                self.assign_use(expr.span, result.clone(), operand);
+            } else {
+                let ty = self.type_of_expr(value);
+                let place = self.temp("break_value", ty.clone());
+                self.lower_expr(value, place);
+                if !ty.is_unit() && ty != MirType::Never {
+                    self.error(expr.span, "`break` value used in a loop that yields unit");
+                }
+            }
+        }
+
+        self.terminate(Terminator::Goto(context.break_block));
+    }
+
+    fn lower_call(&mut self, expr: &Expr, callee: &Expr, args: &[CallArg], dest: Place) {
+        if let Some(path) = expr_path_parts(callee) {
+            if let Some((enum_name, variant)) = self.enum_variant_path(&path) {
+                let shape = self
+                    .signatures
+                    .enum_variant(&enum_name, &variant)
+                    .map_or(VariantShape::Tuple, |variant| variant.kind.shape());
+                let params = self
+                    .signatures
+                    .enum_variant(&enum_name, &variant)
+                    .map_or_else(Vec::new, |variant| match &variant.kind {
+                        VariantKind::Tuple(types) => types.clone(),
+                        VariantKind::Struct(fields) => {
+                            fields.iter().map(|field| field.ty.clone()).collect()
+                        }
+                        VariantKind::Unit => Vec::new(),
+                    });
+                let mut fields = Vec::with_capacity(args.len());
+                for (index, arg) in args.iter().enumerate() {
+                    let expected = params.get(index).cloned().unwrap_or(MirType::Unknown);
+                    fields.push(self.lower_operand(&arg.value, expected));
+                }
+                self.assign(
+                    expr.span,
+                    dest,
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::EnumVariant {
+                            enum_name,
+                            variant,
+                            shape,
+                        },
+                        fields,
+                    },
+                );
+                return;
+            }
+        }
+
+        let (callee, expected_params) =
+            if let ExprKind::MemberAccess { object, member } = &callee.kind {
+                if let Some(module_path) = self.module_path(object) {
+                    let name = format!("{module_path}.{}", member.name);
+                    let params = self
+                        .signatures
+                        .function_signature(&name)
+                        .map_or_else(Vec::new, |sig| sig.params.clone());
+                    (Callee::Function(name), params)
+                } else {
+                    let receiver_ty = self.type_of_expr(object);
+                    let receiver = self.lower_operand(object, receiver_ty.clone());
+                    let signature = self
+                        .signatures
+                        .method_signature(&receiver_ty, &member.name)
+                        .cloned();
+                    let params = signature
+                        .as_ref()
+                        .map_or_else(Vec::new, |sig| sig.params.iter().skip(1).cloned().collect());
+                    (
+                        Callee::Method {
+                            receiver,
+                            name: member.name.clone(),
+                        },
+                        params,
+                    )
+                }
+            } else {
+                let name = expr_path_parts(callee).map_or_else(
+                    || "<unknown>".to_string(),
+                    |parts| {
+                        parts
+                            .iter()
+                            .map(|part| part.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    },
+                );
+                let params = self
+                    .signatures
+                    .function_signature(&name)
+                    .map_or_else(Vec::new, |sig| sig.params.clone());
+                (Callee::Function(name), params)
+            };
+
+        let mut operands = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            let expected = expected_params
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| self.type_of_expr(&arg.value));
+            operands.push(self.lower_operand(&arg.value, expected));
+        }
+
+        self.assign(
+            expr.span,
+            dest,
+            Rvalue::Call {
+                callee,
+                args: operands,
+            },
+        );
+    }
+
+    fn lower_struct_literal(
+        &mut self,
+        expr: &Expr,
+        path: &[Ident],
+        fields: &[(Ident, Expr)],
+        dest: Place,
+    ) {
+        let path_name = path
+            .iter()
+            .map(|part| part.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+
+        if path.len() >= 2 {
+            let enum_name = path[0].name.clone();
+            let variant = path[1].name.clone();
+            if let Some(definition) = self.signatures.enum_variant(&enum_name, &variant) {
+                let expected_fields = match &definition.kind {
+                    VariantKind::Struct(fields) => fields.clone(),
+                    _ => Vec::new(),
+                };
+                let mut operands = Vec::with_capacity(expected_fields.len().max(fields.len()));
+                for expected in &expected_fields {
+                    if let Some((_, value)) =
+                        fields.iter().find(|(name, _)| name.name == expected.name)
+                    {
+                        operands.push(self.lower_operand(value, expected.ty.clone()));
+                    } else {
+                        self.error(
+                            expr.span,
+                            format!(
+                                "missing field `{}` in enum variant construction",
+                                expected.name
+                            ),
+                        );
+                        operands.push(Operand::Const(Constant::Unit));
+                    }
+                }
+                for (name, value) in fields {
+                    if !expected_fields
+                        .iter()
+                        .any(|expected| expected.name == name.name)
+                    {
+                        let ty = self.type_of_expr(value);
+                        operands.push(self.lower_operand(value, ty));
+                    }
+                }
+                self.assign(
+                    expr.span,
+                    dest,
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::EnumVariant {
+                            enum_name,
+                            variant,
+                            shape: VariantShape::Struct,
+                        },
+                        fields: operands,
+                    },
+                );
+                return;
+            }
+        }
+
+        let struct_name = path
+            .first()
+            .map_or_else(|| path_name.clone(), |part| part.name.clone());
+        let expected_fields = self
+            .signatures
+            .structs
+            .iter()
+            .find(|item| item.name == struct_name)
+            .map(|item| item.fields.clone())
+            .unwrap_or_default();
+
+        let mut operands = Vec::new();
+        if expected_fields.is_empty() {
+            for (_, value) in fields {
+                let ty = self.type_of_expr(value);
+                operands.push(self.lower_operand(value, ty));
+            }
+        } else {
+            for expected in &expected_fields {
+                if let Some((_, value)) = fields.iter().find(|(name, _)| name.name == expected.name)
+                {
+                    operands.push(self.lower_operand(value, expected.ty.clone()));
+                } else {
+                    self.error(
+                        expr.span,
+                        format!("missing field `{}` in struct construction", expected.name),
+                    );
+                    operands.push(Operand::Const(Constant::Unit));
+                }
+            }
+        }
+
+        self.assign(
+            expr.span,
+            dest,
+            Rvalue::Aggregate {
+                kind: AggregateKind::Struct(struct_name),
+                fields: operands,
+            },
+        );
+    }
+
+    fn lower_operand(&mut self, expr: &Expr, expected: MirType) -> Operand {
+        match &expr.kind {
+            ExprKind::Literal(literal) => Operand::Const(constant_from_literal(literal)),
+            ExprKind::Variable(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. } => {
+                if let Some(place) = self.lower_place(expr) {
+                    Operand::Copy(place)
+                } else {
+                    let place = self.temp("operand", expected);
+                    self.lower_expr(expr, place.clone());
+                    Operand::Copy(place)
+                }
+            }
+            _ => {
+                let expected = if expected == MirType::Unknown {
+                    self.type_of_expr(expr)
+                } else {
+                    expected
+                };
+                let place = self.temp("operand", expected);
+                self.lower_expr(expr, place.clone());
+                Operand::Copy(place)
+            }
+        }
+    }
+
+    fn lower_place(&mut self, expr: &Expr) -> Option<Place> {
+        match &expr.kind {
+            ExprKind::Variable(name) => self.lookup_local(&name.name).map(Place::local),
+            ExprKind::MemberAccess { object, member } => {
+                let base = self.lower_place_or_temp(object);
+                Some(base.field(member.name.clone()))
+            }
+            ExprKind::Index { target, index } => {
+                let base = self.lower_place_or_temp(target);
+                let index_ty = self.type_of_expr(index);
+                let expected = if index_ty.is_integer() {
+                    index_ty
+                } else {
+                    MirType::i64()
+                };
+                let index = self.lower_operand(index, expected);
+                Some(base.index(index))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                let base = self.lower_place_or_temp(operand);
+                Some(base.deref())
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_place_or_temp(&mut self, expr: &Expr) -> Place {
+        if let Some(place) = self.lower_place(expr) {
+            return place;
+        }
+        let ty = self.type_of_expr(expr);
+        let place = self.temp("base", ty);
+        self.lower_expr(expr, place.clone());
+        place
+    }
+
+    fn type_of_place(&self, place: &Place) -> MirType {
+        let mut ty = self
+            .locals
+            .get(place.local)
+            .map_or(MirType::Unknown, |decl| decl.ty.clone());
+        for projection in &place.projections {
+            ty = match projection {
+                Projection::Field(name) => match &ty {
+                    MirType::Struct(struct_name) => self
+                        .signatures
+                        .field_ty(struct_name, name)
+                        .unwrap_or(MirType::Unknown),
+                    _ => MirType::Unknown,
+                },
+                Projection::Index(_) => match &ty {
+                    MirType::Array { element, .. } => (**element).clone(),
+                    MirType::Ptr { inner, .. } => (**inner).clone(),
+                    MirType::String => MirType::Char,
+                    _ => MirType::Unknown,
+                },
+                Projection::Deref => match &ty {
+                    MirType::Ptr { inner, .. } => (**inner).clone(),
+                    _ => MirType::Unknown,
+                },
+            };
+        }
+        ty
+    }
+
+    fn type_of_expr(&self, expr: &Expr) -> MirType {
+        match &expr.kind {
+            ExprKind::Literal(literal) => constant_from_literal(literal).ty(),
+            ExprKind::Variable(name) => self
+                .lookup_local(&name.name)
+                .map_or(MirType::Unknown, |local| self.locals[local].ty.clone()),
+            ExprKind::Path(path) => {
+                if let Some((enum_name, _)) = self.enum_variant_path(path) {
+                    MirType::Enum(enum_name)
+                } else {
+                    MirType::Unknown
+                }
+            }
+            ExprKind::Binary { op, left, right } => match op {
+                BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq => MirType::Bool,
+                BinaryOp::Pipe => MirType::Unknown,
+                BinaryOp::NullCoalesce => {
+                    let left_ty = self.type_of_expr(left);
+                    if matches!(left_ty, MirType::Optional(_)) {
+                        match left_ty {
+                            MirType::Optional(inner) => *inner,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        left_ty
+                    }
+                }
+                _ => MirType::promote_numeric(&self.type_of_expr(left), &self.type_of_expr(right)),
+            },
+            ExprKind::Unary { op, operand } => match op {
+                UnaryOp::Neg | UnaryOp::BitNot => self.type_of_expr(operand),
+                UnaryOp::Not => MirType::Bool,
+                UnaryOp::Deref => match self.type_of_expr(operand) {
+                    MirType::Ptr { inner, .. } => *inner,
+                    _ => MirType::Unknown,
+                },
+                UnaryOp::AddressOf | UnaryOp::AddressOfMut => MirType::Ptr {
+                    inner: Box::new(self.type_of_expr(operand)),
+                    mutable: *op == UnaryOp::AddressOfMut,
+                },
+            },
+            ExprKind::Assignment { .. } | ExprKind::While { .. } | ExprKind::For { .. } => {
+                MirType::Unit
+            }
+            ExprKind::Call { callee, .. } => self.type_of_call(callee),
+            ExprKind::TypeApply { .. } | ExprKind::Lambda { .. } => MirType::Unknown,
+            ExprKind::MemberAccess { object, member } => {
+                self.field_type_of(&self.type_of_expr(object), &member.name)
+            }
+            ExprKind::Index { target, .. } => match self.type_of_expr(target) {
+                MirType::Array { element, .. } => *element,
+                MirType::Ptr { inner, .. } => *inner,
+                MirType::String => MirType::Char,
+                _ => MirType::Unknown,
+            },
+            ExprKind::Array(items) => MirType::Array {
+                element: Box::new(
+                    items
+                        .first()
+                        .map_or(MirType::Unknown, |item| self.type_of_expr(item)),
+                ),
+                size: Some(items.len()),
+            },
+            ExprKind::Tuple(items) if items.is_empty() => MirType::Unit,
+            ExprKind::Tuple(items) => {
+                MirType::Tuple(items.iter().map(|item| self.type_of_expr(item)).collect())
+            }
+            ExprKind::StructLiteral { path, .. } => {
+                if path.len() >= 2 {
+                    MirType::Enum(path[0].name.clone())
+                } else {
+                    path.first()
+                        .map_or(MirType::Unknown, |part| MirType::Struct(part.name.clone()))
+                }
+            }
+            ExprKind::Block(block) | ExprKind::RawBlock(block) => self.type_of_block(block),
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if else_branch.is_some() {
+                    self.type_of_block(then_branch)
+                } else {
+                    MirType::Unit
+                }
+            }
+            ExprKind::Match { arms, .. } => arms
+                .first()
+                .map_or(MirType::Unit, |arm| self.type_of_expr(&arm.body)),
+            ExprKind::Loop { body } => self.break_value_type(body),
+            ExprKind::Break(_) | ExprKind::Continue | ExprKind::Return(_) => MirType::Never,
+            ExprKind::Range { start, end, .. } => MirType::Range(Box::new(
+                start
+                    .as_deref()
+                    .map(|expr| self.type_of_expr(expr))
+                    .or_else(|| end.as_deref().map(|expr| self.type_of_expr(expr)))
+                    .unwrap_or_else(MirType::i64),
+            )),
+            ExprKind::Cast { target_type, .. } => resolve_type_expr(target_type, &[]),
+            ExprKind::Sizeof(_) | ExprKind::Alignof(_) => MirType::Int {
+                signed: false,
+                bits: 64,
+            },
+        }
+    }
+
+    fn type_of_block(&self, block: &Block) -> MirType {
+        match block.statements.last() {
+            Some(Stmt {
+                kind: StmtKind::Expr(expr),
+                ..
+            }) => self.type_of_expr(expr),
+            Some(Stmt {
+                kind: StmtKind::Return(_),
+                ..
+            }) => MirType::Never,
+            _ => MirType::Unit,
+        }
+    }
+
+    fn type_of_call(&self, callee: &Expr) -> MirType {
+        if let Some(path) = expr_path_parts(callee) {
+            if let Some((enum_name, _)) = self.enum_variant_path(&path) {
+                return MirType::Enum(enum_name);
+            }
+        }
+
+        match &callee.kind {
+            ExprKind::MemberAccess { object, member } => {
+                if let Some(module_path) = self.module_path(object) {
+                    let name = format!("{module_path}.{}", member.name);
+                    return self
+                        .signatures
+                        .function_return(&name)
+                        .or_else(|| Signatures::builtin_return(&name))
+                        .unwrap_or(MirType::Unknown);
+                }
+                let receiver = self.type_of_expr(object);
+                self.signatures
+                    .method_return(&receiver, &member.name)
+                    .or_else(|| Signatures::builtin_return(&member.name))
+                    .unwrap_or(MirType::Unknown)
+            }
+            ExprKind::TypeApply { callee, .. } => self.type_of_call(callee),
+            _ => {
+                let name = expr_path_parts(callee)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .map(|part| part.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .unwrap_or_default();
+                self.signatures
+                    .function_return(&name)
+                    .or_else(|| Signatures::builtin_return(&name))
+                    .unwrap_or(MirType::Unknown)
+            }
+        }
+    }
+
+    fn field_type_of(&self, ty: &MirType, field: &str) -> MirType {
+        match ty {
+            MirType::Struct(name) => self
+                .signatures
+                .field_ty(name, field)
+                .unwrap_or(MirType::Unknown),
+            _ => MirType::Unknown,
+        }
+    }
+
+    fn enum_variant_path(&self, path: &[Ident]) -> Option<(String, String)> {
+        if path.len() < 2 {
+            return None;
+        }
+        let enum_name = &path[0].name;
+        let variant = &path[1].name;
+        self.signatures
+            .enum_variant(enum_name, variant)
+            .map(|_| (enum_name.clone(), variant.clone()))
+    }
+
+    fn module_path(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Variable(name) => {
+                if self.lookup_local(&name.name).is_none() {
+                    Some(name.name.clone())
+                } else {
+                    None
+                }
+            }
+            ExprKind::Path(path) => Some(
+                path.iter()
+                    .map(|part| part.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            ),
+            ExprKind::MemberAccess { object, member } => self
+                .module_path(object)
+                .map(|path| format!("{path}.{}", member.name)),
+            _ => None,
+        }
+    }
+
+    fn break_value_type(&self, body: &Block) -> MirType {
+        for stmt in &body.statements {
+            if let Some(found) = break_value_type_in_stmt(stmt, self) {
+                return found;
+            }
+        }
+        MirType::Unit
+    }
+}
+
+fn break_value_type_in_stmt(stmt: &Stmt, lowerer: &FunctionLowerer<'_>) -> Option<MirType> {
+    match &stmt.kind {
+        StmtKind::Expr(expr) => break_value_type_in_expr(expr, lowerer),
+        StmtKind::Let { initializer, .. } => initializer
+            .as_ref()
+            .and_then(|expr| break_value_type_in_expr(expr, lowerer)),
+        StmtKind::Const { initializer, .. } => break_value_type_in_expr(initializer, lowerer),
+        StmtKind::Return(value) => value
+            .as_ref()
+            .and_then(|expr| break_value_type_in_expr(expr, lowerer)),
+        StmtKind::Item(_) => None,
+    }
+}
+
+fn break_value_type_in_expr(expr: &Expr, lowerer: &FunctionLowerer<'_>) -> Option<MirType> {
+    match &expr.kind {
+        ExprKind::Break(Some(value)) => Some(lowerer.type_of_expr(value)),
+        ExprKind::Block(block) | ExprKind::RawBlock(block) => block
+            .statements
+            .iter()
+            .find_map(|stmt| break_value_type_in_stmt(stmt, lowerer)),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => then_branch
+            .statements
+            .iter()
+            .find_map(|stmt| break_value_type_in_stmt(stmt, lowerer))
+            .or_else(|| {
+                else_branch
+                    .as_ref()
+                    .and_then(|else_expr| break_value_type_in_expr(else_expr, lowerer))
+            }),
+        ExprKind::Match { arms, .. } => arms
+            .iter()
+            .find_map(|arm| break_value_type_in_expr(&arm.body, lowerer)),
+        // Nested loops own their breaks; all other expressions contain none.
+        _ => None,
+    }
+}
+
+fn binary_op(op: BinaryOp) -> Option<BinOp> {
+    Some(match op {
+        BinaryOp::Add => BinOp::Add,
+        BinaryOp::Sub => BinOp::Sub,
+        BinaryOp::Mul => BinOp::Mul,
+        BinaryOp::Div => BinOp::Div,
+        BinaryOp::Mod => BinOp::Rem,
+        BinaryOp::Power => BinOp::Pow,
+        BinaryOp::Eq => BinOp::Eq,
+        BinaryOp::NotEq => BinOp::Ne,
+        BinaryOp::Lt => BinOp::Lt,
+        BinaryOp::LtEq => BinOp::Le,
+        BinaryOp::Gt => BinOp::Gt,
+        BinaryOp::GtEq => BinOp::Ge,
+        BinaryOp::BitAnd => BinOp::BitAnd,
+        BinaryOp::BitOr => BinOp::BitOr,
+        BinaryOp::BitXor => BinOp::BitXor,
+        BinaryOp::Shl => BinOp::Shl,
+        BinaryOp::Shr => BinOp::Shr,
+        BinaryOp::NullCoalesce => BinOp::NullCoalesce,
+        BinaryOp::And | BinaryOp::Or | BinaryOp::Pipe => return None,
+    })
+}
+
+fn assign_op(op: AssignOp) -> Option<BinOp> {
+    Some(match op {
+        AssignOp::Assign => return None,
+        AssignOp::AddAssign => BinOp::Add,
+        AssignOp::SubAssign => BinOp::Sub,
+        AssignOp::MulAssign => BinOp::Mul,
+        AssignOp::DivAssign => BinOp::Div,
+        AssignOp::ModAssign => BinOp::Rem,
+        AssignOp::BitAndAssign => BinOp::BitAnd,
+        AssignOp::BitOrAssign => BinOp::BitOr,
+        AssignOp::BitXorAssign => BinOp::BitXor,
+        AssignOp::ShlAssign => BinOp::Shl,
+        AssignOp::ShrAssign => BinOp::Shr,
+    })
+}
+
+fn constant_from_literal(literal: &Literal) -> Constant {
+    match literal {
+        Literal::Int(value) => Constant::Int(*value),
+        Literal::Float(value) => Constant::Float(*value),
+        Literal::String(value) | Literal::RawString(value) => Constant::Str(value.clone()),
+        Literal::Char(value) => Constant::Char(*value),
+        Literal::Bool(value) => Constant::Bool(*value),
+        Literal::Nil => Constant::Nil,
+    }
+}
+
+fn expr_path_parts(expr: &Expr) -> Option<Vec<Ident>> {
+    match &expr.kind {
+        ExprKind::Variable(name) => Some(vec![name.clone()]),
+        ExprKind::Path(path) => Some(path.clone()),
+        ExprKind::TypeApply { callee, .. } => expr_path_parts(callee),
+        ExprKind::MemberAccess { object, member } => {
+            let mut path = expr_path_parts(object)?;
+            path.push(member.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}

@@ -65,6 +65,24 @@ fn test_cli_build_and_run_aub_bundle() {
 }
 
 #[test]
+fn test_cli_mir_command() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/01_basics.au");
+
+    let output = Command::new(bin)
+        .arg("mir")
+        .arg(&sample)
+        .output()
+        .expect("Failed to execute aurora mir");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("def main("), "{stdout}");
+    assert!(stdout.contains("bb0:"), "{stdout}");
+    assert!(stdout.contains("call abs("), "{stdout}");
+}
+
+#[test]
 fn test_cli_fmt_check() {
     let bin = get_aurora_bin();
     let sample = get_repo_root().join("examples/algorithms.au");

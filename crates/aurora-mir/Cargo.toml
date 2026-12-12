@@ -1,0 +1,18 @@
+[package]
+name = "aurora-mir"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Typed mid-level intermediate representation for the Aurora compiler"
+
+[dependencies]
+aurora-ast = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+aurora-lexer = { workspace = true }
+aurora-parser = { workspace = true }
+
+[lints]
+workspace = true
