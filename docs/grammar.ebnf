@@ -89,10 +89,12 @@ term           = factor, { ( "+" | "-" ), factor } ;
 factor         = power, { ( "*" | "/" | "%" ), power } ;
 power          = unary, [ "**", power ] ;
 
-unary          = ( "-" | "!" | "~" | "ref", [ "mut" ] ), unary
+unary          = ( "-" | "!" | "~" ), unary
+               | "ref", [ "mut" ], unary
                | postfix ;
 postfix        = primary, { call | index | member | cast } ;
-call           = "(", [ args ], ")" ;
+call           = [ type_args ], "(", [ args ], ")" ;
+type_args      = "::", "<", type, { ",", type }, ">" ;
 args           = arg, { ",", arg }, [ "," ] ;
 arg            = [ ident, ":" ], expr ;
 index          = "[", expr, "]" ;
