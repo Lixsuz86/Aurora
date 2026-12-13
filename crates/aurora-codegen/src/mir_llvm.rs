@@ -180,7 +180,7 @@ impl<'a> Generator<'a> {
             ));
         }
 
-        let return_ty = llvm_value_type(&main.return_ty)?;
+        let return_ty = llvm_value_type(self.module, &main.return_ty)?;
         let call = if return_ty == "void" {
             format!("  call void @fn.{main_id}()")
         } else {
@@ -226,10 +226,10 @@ impl FunctionGen<'_> {
             }
         }
 
-        let return_ty = llvm_value_type(&self.function.return_ty)?;
+        let return_ty = llvm_value_type(self.module, &self.function.return_ty)?;
         let mut params = Vec::with_capacity(self.function.params.len());
         for (index, param) in self.function.params.iter().enumerate() {
-            let ty = llvm_value_type(&self.function.local_ty(*param))?;
+            let ty = llvm_value_type(self.module, &self.function.local_ty(*param))?;
             params.push(format!("{ty} %arg{index}"));
         }
 
@@ -248,7 +248,7 @@ impl FunctionGen<'_> {
             match &local.ty {
                 MirType::Unit | MirType::Never => self.local_slots.push(None),
                 ty => {
-                    let llvm = llvm_value_type(ty)?;
+                    let llvm = llvm_value_type(self.module, ty)?;
                     let slot = format!("%_{index}");
                     let _ = writeln!(self.allocas, "  {slot} = alloca {llvm}");
                     self.local_slots.push(Some(slot));
@@ -267,7 +267,7 @@ impl FunctionGen<'_> {
                     self.function.locals[*param].name, self.function.name
                 )));
             };
-            let llvm = llvm_value_type(&ty)?;
+            let llvm = llvm_value_type(self.module, &ty)?;
             let _ = writeln!(self.allocas, "  store {llvm} %arg{index}, ptr {slot}");
         }
         Ok(())
@@ -295,7 +295,7 @@ impl FunctionGen<'_> {
         let _ = writeln!(
             self.body,
             "  store {} {value}, ptr {ptr}",
-            llvm_value_type(&place_ty)?
+            llvm_value_type(self.module, &place_ty)?
         );
         Ok(())
     }
@@ -323,7 +323,7 @@ impl FunctionGen<'_> {
                 otherwise,
             } => {
                 let (value, ty) = self.emit_operand(discr)?;
-                let llvm = llvm_value_type(&ty)?;
+                let llvm = llvm_value_type(self.module, &ty)?;
                 let mut cases = String::new();
                 for (case, target) in targets {
                     let _ = writeln!(cases, "    {llvm} {case}, label %bb{target}");
@@ -342,7 +342,7 @@ impl FunctionGen<'_> {
                     let _ = writeln!(
                         self.body,
                         "  ret {} {operand}",
-                        llvm_value_type(&self.function.return_ty)?
+                        llvm_value_type(self.module, &self.function.return_ty)?
                     );
                 } else {
                     return Err(CodegenError::Unsupported(format!(
@@ -373,17 +373,97 @@ impl FunctionGen<'_> {
                 let value = self.coerce(value, &from, target)?;
                 Ok((value, target.clone()))
             }
-            Rvalue::SizeOf(ty) => Ok((mir_type_size(ty)?.to_string(), MirType::i64())),
-            Rvalue::AlignOf(ty) => Ok((mir_type_align(ty)?.to_string(), MirType::i64())),
+            Rvalue::SizeOf(ty) => Ok((mir_type_size(self.module, ty)?.to_string(), MirType::i64())),
+            Rvalue::AlignOf(ty) => {
+                Ok((mir_type_align(self.module, ty)?.to_string(), MirType::i64()))
+            }
             Rvalue::AddressOf { .. } => Err(CodegenError::Unsupported(
                 "taking an address (`ref`) is not supported by the MIR native backend yet"
                     .to_string(),
             )),
-            Rvalue::Aggregate { kind, .. } => Err(CodegenError::Unsupported(format!(
-                "constructing {} is not supported by the MIR native backend yet",
+            Rvalue::Aggregate { kind, fields } => self.emit_aggregate(kind, fields, dest_ty),
+        }
+    }
+
+    fn emit_aggregate(
+        &mut self,
+        kind: &AggregateKind,
+        fields: &[Operand],
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        let aggregate_ty = llvm_value_type(self.module, dest_ty)?;
+
+        match (kind, dest_ty) {
+            (AggregateKind::Struct(name), MirType::Struct(_)) => {
+                let definition = self.module.struct_def(name).ok_or_else(|| {
+                    CodegenError::Unsupported(format!("unknown struct `{name}` in MIR"))
+                })?;
+                if fields.len() != definition.fields.len() {
+                    return Err(CodegenError::Unsupported(format!(
+                        "struct `{name}` expects {} fields but got {}",
+                        definition.fields.len(),
+                        fields.len()
+                    )));
+                }
+                self.insert_fields(&aggregate_ty, dest_ty, fields)
+            }
+            (AggregateKind::Tuple, MirType::Tuple(items)) => {
+                if fields.len() != items.len() {
+                    return Err(CodegenError::Unsupported(format!(
+                        "tuple expects {} elements but got {}",
+                        items.len(),
+                        fields.len()
+                    )));
+                }
+                self.insert_fields(&aggregate_ty, dest_ty, fields)
+            }
+            (
+                AggregateKind::Array,
+                MirType::Array {
+                    size: Some(size), ..
+                },
+            ) => {
+                if fields.len() != *size {
+                    return Err(CodegenError::Unsupported(format!(
+                        "array expects {size} elements but got {}",
+                        fields.len()
+                    )));
+                }
+                self.insert_fields(&aggregate_ty, dest_ty, fields)
+            }
+            (AggregateKind::EnumVariant { .. } | AggregateKind::Range, _) => {
+                Err(CodegenError::Unsupported(format!(
+                    "constructing {} is not supported by the MIR native backend yet",
+                    describe_aggregate(kind)
+                )))
+            }
+            _ => Err(CodegenError::Unsupported(format!(
+                "cannot construct {} as MIR type `{dest_ty}`",
                 describe_aggregate(kind)
             ))),
         }
+    }
+
+    fn insert_fields(
+        &mut self,
+        aggregate_ty: &str,
+        dest_ty: &MirType,
+        fields: &[Operand],
+    ) -> Result<(String, MirType), CodegenError> {
+        let mut value = "poison".to_string();
+        for (index, field) in fields.iter().enumerate() {
+            let field_ty = aggregate_element_type(self.module, dest_ty, index)?;
+            let (operand, operand_ty) = self.emit_operand(field)?;
+            let operand = self.coerce(operand, &operand_ty, &field_ty)?;
+            let field_llvm = llvm_value_type(self.module, &field_ty)?;
+            let temp = self.temp();
+            let _ = writeln!(
+                self.body,
+                "  {temp} = insertvalue {aggregate_ty} {value}, {field_llvm} {operand}, {index}"
+            );
+            value = temp;
+        }
+        Ok((value, dest_ty.clone()))
     }
 
     fn emit_operand(&mut self, operand: &Operand) -> Result<(String, MirType), CodegenError> {
@@ -395,7 +475,7 @@ impl FunctionGen<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {temp} = load {}, ptr {ptr}",
-                    llvm_value_type(&ty)?
+                    llvm_value_type(self.module, &ty)?
                 );
                 Ok((temp, ty))
             }
@@ -621,7 +701,7 @@ impl FunctionGen<'_> {
         let bits = *bits;
         let left = self.coerce(left_value, left_ty, &ty)?;
         let right = self.coerce(right_value, right_ty, &ty)?;
-        let llvm = llvm_value_type(&ty)?;
+        let llvm = llvm_value_type(self.module, &ty)?;
 
         let comparison = match op {
             BinOp::Eq => Some("oeq"),
@@ -694,7 +774,7 @@ impl FunctionGen<'_> {
                     let _ = writeln!(
                         self.body,
                         "  {temp} = fneg {} {value}",
-                        llvm_value_type(&target)?
+                        llvm_value_type(self.module, &target)?
                     );
                     Ok((temp, target))
                 }
@@ -775,10 +855,13 @@ impl FunctionGen<'_> {
                 let param_ty = function.local_ty(*param);
                 let (value, ty) = self.emit_operand(arg)?;
                 let value = self.coerce(value, &ty, &param_ty)?;
-                arguments.push(format!("{} {value}", llvm_value_type(&param_ty)?));
+                arguments.push(format!(
+                    "{} {value}",
+                    llvm_value_type(self.module, &param_ty)?
+                ));
             }
 
-            let return_ty = llvm_value_type(&function.return_ty)?;
+            let return_ty = llvm_value_type(self.module, &function.return_ty)?;
             if return_ty == "void" {
                 let _ = writeln!(self.body, "  call void @fn.{id}({})", arguments.join(", "));
                 Ok((String::new(), MirType::Unit))
@@ -969,7 +1052,7 @@ impl FunctionGen<'_> {
                 Ok(temp)
             }
             (MirType::Bool, MirType::Float { .. }) => {
-                let float_ty = llvm_value_type(to)?;
+                let float_ty = llvm_value_type(self.module, to)?;
                 let wide = self.temp();
                 let _ = writeln!(self.body, "  {wide} = zext i1 {value} to i32");
                 let temp = self.temp();
@@ -1005,7 +1088,7 @@ impl FunctionGen<'_> {
                 },
                 MirType::Float { .. },
             ) => {
-                let float_ty = llvm_value_type(to)?;
+                let float_ty = llvm_value_type(self.module, to)?;
                 let temp = self.temp();
                 let instruction = if *signed { "sitofp" } else { "uitofp" };
                 let _ = writeln!(
@@ -1015,8 +1098,8 @@ impl FunctionGen<'_> {
                 Ok(temp)
             }
             (MirType::Float { bits: from_bits }, MirType::Float { bits: to_bits }) => {
-                let from_llvm = llvm_value_type(from)?;
-                let to_llvm = llvm_value_type(to)?;
+                let from_llvm = llvm_value_type(self.module, from)?;
+                let to_llvm = llvm_value_type(self.module, to)?;
                 let temp = self.temp();
                 if from_bits > to_bits {
                     let _ = writeln!(
@@ -1032,7 +1115,7 @@ impl FunctionGen<'_> {
                 Ok(temp)
             }
             (MirType::Float { .. }, MirType::Int { bits, signed }) => {
-                let from_llvm = llvm_value_type(from)?;
+                let from_llvm = llvm_value_type(self.module, from)?;
                 let temp = self.temp();
                 let instruction = if *signed { "fptosi" } else { "fptoui" };
                 let _ = writeln!(
@@ -1075,7 +1158,7 @@ impl FunctionGen<'_> {
                 }
             }
             (MirType::Char, MirType::Float { .. }) => {
-                let float_ty = llvm_value_type(to)?;
+                let float_ty = llvm_value_type(self.module, to)?;
                 let temp = self.temp();
                 let _ = writeln!(self.body, "  {temp} = uitofp i32 {value} to {float_ty}");
                 Ok(temp)
@@ -1095,7 +1178,7 @@ impl FunctionGen<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {temp} = fcmp une {} {value}, 0.000000e+00",
-                    llvm_value_type(from)?
+                    llvm_value_type(self.module, from)?
                 );
                 Ok(temp)
             }
@@ -1167,16 +1250,73 @@ impl FunctionGen<'_> {
                     ty = *inner;
                 }
                 Projection::Field(name) => {
-                    return Err(CodegenError::Unsupported(format!(
-                        "field projection `.{name}` is not supported by the MIR native backend yet"
-                    )));
+                    let struct_name = match &ty {
+                        MirType::Struct(name) => name.clone(),
+                        other => {
+                            return Err(CodegenError::Unsupported(format!(
+                                "cannot project field `.{name}` from MIR type `{other}`"
+                            )));
+                        }
+                    };
+                    let (index, field_ty) = {
+                        let definition = self.module.struct_def(&struct_name).ok_or_else(|| {
+                            CodegenError::Unsupported(format!(
+                                "unknown struct `{struct_name}` in MIR"
+                            ))
+                        })?;
+                        let index = definition
+                            .fields
+                            .iter()
+                            .position(|field| &field.name == name)
+                            .ok_or_else(|| {
+                                CodegenError::Unsupported(format!(
+                                    "struct `{struct_name}` has no field `{name}`"
+                                ))
+                            })?;
+                        (index, definition.fields[index].ty.clone())
+                    };
+                    let llvm_ty = llvm_value_type(self.module, &ty)?;
+                    let temp = self.temp();
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = getelementptr {llvm_ty}, ptr {pointer}, i32 0, i32 {index}"
+                    );
+                    pointer = temp;
+                    ty = field_ty;
                 }
-                Projection::Index(_) => {
-                    return Err(CodegenError::Unsupported(
-                        "index projection is not supported by the MIR native backend yet"
-                            .to_string(),
-                    ));
-                }
+                Projection::Index(operand) => match ty.clone() {
+                    MirType::Array { element, .. } => {
+                        let (value, value_ty) = self.emit_operand(operand)?;
+                        let value = self.coerce(value, &value_ty, &MirType::i64())?;
+                        let llvm_ty = llvm_value_type(self.module, &ty)?;
+                        let temp = self.temp();
+                        let _ = writeln!(
+                            self.body,
+                            "  {temp} = getelementptr {llvm_ty}, ptr {pointer}, i64 0, i64 {value}"
+                        );
+                        pointer = temp;
+                        ty = *element;
+                    }
+                    MirType::Ptr { inner, .. } => {
+                        let base = self.temp();
+                        let _ = writeln!(self.body, "  {base} = load ptr, ptr {pointer}");
+                        let (value, value_ty) = self.emit_operand(operand)?;
+                        let value = self.coerce(value, &value_ty, &MirType::i64())?;
+                        let llvm_inner = llvm_value_type(self.module, &inner)?;
+                        let temp = self.temp();
+                        let _ = writeln!(
+                            self.body,
+                            "  {temp} = getelementptr {llvm_inner}, ptr {base}, i64 {value}"
+                        );
+                        pointer = temp;
+                        ty = *inner;
+                    }
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "cannot index MIR type `{other}`"
+                        )));
+                    }
+                },
             }
         }
 
@@ -1196,7 +1336,15 @@ impl FunctionGen<'_> {
     }
 }
 
-fn llvm_value_type(ty: &MirType) -> Result<String, CodegenError> {
+fn llvm_value_type(module: &Module, ty: &MirType) -> Result<String, CodegenError> {
+    llvm_value_type_inner(module, ty, &mut Vec::new())
+}
+
+fn llvm_value_type_inner(
+    module: &Module,
+    ty: &MirType,
+    visiting: &mut Vec<String>,
+) -> Result<String, CodegenError> {
     match ty {
         MirType::Unit | MirType::Never => Ok("void".to_string()),
         MirType::Bool => Ok("i1".to_string()),
@@ -1205,6 +1353,37 @@ fn llvm_value_type(ty: &MirType) -> Result<String, CodegenError> {
         MirType::Float { bits: 64 } => Ok("double".to_string()),
         MirType::Char => Ok("i32".to_string()),
         MirType::String | MirType::Ptr { .. } => Ok("ptr".to_string()),
+        MirType::Tuple(items) => {
+            let mut fields = Vec::with_capacity(items.len());
+            for item in items {
+                fields.push(llvm_value_type_inner(module, item, visiting)?);
+            }
+            Ok(format!("{{ {} }}", fields.join(", ")))
+        }
+        MirType::Array {
+            element,
+            size: Some(size),
+        } => {
+            let element = llvm_value_type_inner(module, element, visiting)?;
+            Ok(format!("[{size} x {element}]"))
+        }
+        MirType::Struct(name) => {
+            if visiting.contains(name) {
+                return Err(CodegenError::Unsupported(format!(
+                    "recursive struct `{name}` has no finite native layout"
+                )));
+            }
+            let definition = module.struct_def(name).ok_or_else(|| {
+                CodegenError::Unsupported(format!("unknown struct `{name}` in MIR"))
+            })?;
+            visiting.push(name.clone());
+            let mut fields = Vec::with_capacity(definition.fields.len());
+            for field in &definition.fields {
+                fields.push(llvm_value_type_inner(module, &field.ty, visiting)?);
+            }
+            visiting.pop();
+            Ok(format!("{{ {} }}", fields.join(", ")))
+        }
         MirType::Unknown => Err(CodegenError::Unsupported(
             "cannot emit LLVM for an unresolved MIR type".to_string(),
         )),
@@ -1214,20 +1393,103 @@ fn llvm_value_type(ty: &MirType) -> Result<String, CodegenError> {
     }
 }
 
-fn mir_type_size(ty: &MirType) -> Result<u64, CodegenError> {
+fn mir_type_size(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
     match ty {
         MirType::Bool => Ok(1),
         MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
         MirType::Char => Ok(4),
         MirType::String | MirType::Ptr { .. } => Ok(8),
+        MirType::Array {
+            element,
+            size: Some(size),
+        } => Ok(mir_type_size(module, element)? * u64::try_from(*size).unwrap_or(0)),
+        MirType::Tuple(items) => {
+            let mut fields = Vec::with_capacity(items.len());
+            for item in items {
+                fields.push((mir_type_size(module, item)?, mir_type_align(module, item)?));
+            }
+            Ok(aggregate_size(fields))
+        }
+        MirType::Struct(name) => {
+            let definition = module.struct_def(name).ok_or_else(|| {
+                CodegenError::Unsupported(format!("unknown struct `{name}` in MIR"))
+            })?;
+            let mut fields = Vec::with_capacity(definition.fields.len());
+            for field in &definition.fields {
+                fields.push((
+                    mir_type_size(module, &field.ty)?,
+                    mir_type_align(module, &field.ty)?,
+                ));
+            }
+            Ok(aggregate_size(fields))
+        }
         other => Err(CodegenError::Unsupported(format!(
             "`sizeof` is not supported for MIR type `{other}` yet"
         ))),
     }
 }
 
-fn mir_type_align(ty: &MirType) -> Result<u64, CodegenError> {
-    mir_type_size(ty)
+fn mir_type_align(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
+    match ty {
+        MirType::Bool => Ok(1),
+        MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
+        MirType::Char => Ok(4),
+        MirType::String | MirType::Ptr { .. } => Ok(8),
+        MirType::Array { element, .. } => mir_type_align(module, element),
+        MirType::Tuple(items) => items.iter().try_fold(1u64, |align, item| {
+            Ok::<u64, CodegenError>(align.max(mir_type_align(module, item)?))
+        }),
+        MirType::Struct(name) => {
+            let definition = module.struct_def(name).ok_or_else(|| {
+                CodegenError::Unsupported(format!("unknown struct `{name}` in MIR"))
+            })?;
+            definition.fields.iter().try_fold(1u64, |align, field| {
+                Ok::<u64, CodegenError>(align.max(mir_type_align(module, &field.ty)?))
+            })
+        }
+        _ => mir_type_size(module, ty),
+    }
+}
+
+fn aggregate_size(fields: Vec<(u64, u64)>) -> u64 {
+    let mut offset = 0u64;
+    let mut align = 1u64;
+    for (size, field_align) in fields {
+        align = align.max(field_align);
+        offset = align_up(offset, field_align) + size;
+    }
+    align_up(offset, align)
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    if align == 0 {
+        value
+    } else {
+        value.div_ceil(align) * align
+    }
+}
+
+fn aggregate_element_type(
+    module: &Module,
+    ty: &MirType,
+    index: usize,
+) -> Result<MirType, CodegenError> {
+    match ty {
+        MirType::Struct(name) => module
+            .struct_def(name)
+            .and_then(|definition| definition.fields.get(index))
+            .map(|field| field.ty.clone())
+            .ok_or_else(|| {
+                CodegenError::Unsupported(format!("struct `{name}` has no field at index {index}"))
+            }),
+        MirType::Tuple(items) => items.get(index).cloned().ok_or_else(|| {
+            CodegenError::Unsupported(format!("tuple has no element at index {index}"))
+        }),
+        MirType::Array { element, .. } => Ok((**element).clone()),
+        other => Err(CodegenError::Unsupported(format!(
+            "MIR type `{other}` has no element at index {index}"
+        ))),
+    }
 }
 
 fn describe_aggregate(kind: &AggregateKind) -> String {

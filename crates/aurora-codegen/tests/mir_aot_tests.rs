@@ -1,4 +1,4 @@
-﻿//! Integration tests for the typed MIR native pipeline.
+//! Integration tests for the typed MIR native pipeline.
 
 use aurora_ast::ast::Program;
 use aurora_codegen::{
@@ -102,24 +102,23 @@ fn mir_ir_is_typed() {
 }
 
 #[test]
-fn mir_reports_aggregates_as_unsupported() {
+fn mir_reports_enum_aggregates_as_unsupported() {
     let program = analyze(
-        r"
-struct Point {
-    x: i64
-    y: i64
+        r#"
+enum Shape {
+    Circle(radius: f64)
 }
 
 def main() {
-    let p = Point(x: 1, y: 2)
-    println(p)
+    let shape = Shape.Circle(1.0)
+    println("constructed")
 }
-",
+"#,
     );
     let module = lower_to_mir(&program).unwrap();
     let error = generate_mir_ir(&module, None).unwrap_err();
     let message = error.to_string();
-    assert!(message.contains("Point"), "{message}");
+    assert!(message.contains("Shape"), "{message}");
     assert!(message.contains("not supported"), "{message}");
 }
 
@@ -219,4 +218,40 @@ def main() {
     );
 
     assert_eq!(run_native(&program, "strings-mir", true), "yes no\n");
+}
+
+#[test]
+fn mir_runs_structs_and_arrays() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+struct Point {
+    x: i64
+    y: i64
+}
+
+def make(x: i64, y: i64) -> Point {
+    Point(x: x, y: y)
+}
+
+def main() {
+    let point = make(3, 4)
+    println(point.x, point.y)
+
+    var items = [10, 20, 30]
+    items[1] = 99
+    println(items[0], items[1], items[2])
+
+    let moved = Point(x: point.x + 1, y: point.y + 1)
+    println(moved.x, moved.y)
+}
+",
+    );
+
+    let output = run_native(&program, "aggregates-mir", true);
+    assert_eq!(output, "3 4\n10 99 30\n4 5\n");
 }

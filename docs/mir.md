@@ -126,8 +126,9 @@ cargo run -p aurora-cli -- aot examples/fibonacci.au --backend mir --emit-llvm
 
 İlk dilim fonksiyonları, skaler local'leri, aritmetiği, karşılaştırmaları,
 cast'leri, `if`/`while`/`loop` kontrol akışını, doğrudan çağrıları,
-`println`/`print` ve stdlib native çağrılarını kapsar. Struct/enum/tuple/
-array aggregate'leri, alan/indeks projeksiyonları ve `match` henüz
+`println`/`print` ve stdlib native çağrılarını kapsar. Struct, tuple ve
+sabit boyutlu array'ler LLVM literal aggregate tipleriyle taşınır; alan ve
+indeks projeksiyonları GEP ile üretilir. Enum varyantları ve `match` henüz
 `Unsupported` olarak raporlanır.
 
 ## Sonraki adım

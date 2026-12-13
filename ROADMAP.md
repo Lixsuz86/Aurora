@@ -167,7 +167,9 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 - [x] `aurora aot --backend mir` opt-in yolu; varsayılan hâlâ bytecode.
 - [x] VM ile native arasında diferansiyel testler (fibonacci, temel
   kontrol akışı, string dönüşleri).
-- [ ] Aggregate (struct/enum/tuple/array) layout ve `match` lowering.
+- [x] Struct/tuple/array layout, aggregate construction ve alan/indeks
+  projeksiyonları.
+- [ ] Enum layout ve `match` lowering.
 - [ ] MIR `mem2reg` ve temel sadeleştirmeler.
 
 ### P2 — Kendi x86-64 backend'i
