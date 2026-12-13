@@ -162,9 +162,12 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 - [ ] Dizi iterasyonu ve destructuring.
 
 ### P1.3 MIR → LLVM
-- [ ] MIR→LLVM IR indirgemesi.
-- [ ] `aurora aot` yolunu MIR üzerinden çalıştırma.
-- [ ] VM ile native arasında diferansiyel testler.
+- [x] Skaler MIR→LLVM IR indirgemesi (iN, f32/f64, bool, char, string,
+  pointer); `%av` yalnızca runtime sınırında.
+- [x] `aurora aot --backend mir` opt-in yolu; varsayılan hâlâ bytecode.
+- [x] VM ile native arasında diferansiyel testler (fibonacci, temel
+  kontrol akışı, string dönüşleri).
+- [ ] Aggregate (struct/enum/tuple/array) layout ve `match` lowering.
 - [ ] MIR `mem2reg` ve temel sadeleştirmeler.
 
 ### P2 — Kendi x86-64 backend'i

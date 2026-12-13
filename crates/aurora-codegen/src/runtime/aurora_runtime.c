@@ -183,6 +183,20 @@ static char *av_as_cstr(Av *value) {
     return (char *)value->p;
 }
 
+/* Typed accessors used by the typed MIR native backend. */
+
+int64_t av_value_int(Av *value) {
+    return av_as_int(value);
+}
+
+double av_value_float(Av *value) {
+    return av_as_double(value);
+}
+
+const char *av_value_cstr(Av *value) {
+    return av_as_cstr(value);
+}
+
 static AvArray *av_as_array(Av *value) {
     if (value->tag != AV_ARRAY || value->p == NULL) {
         av_die("expected an array value");

@@ -261,3 +261,62 @@ fn test_cli_repl_persists_symbols_and_prints_expression_results() {
         "REPL did not preserve symbols / print expression value:\n{stdout}"
     );
 }
+
+
+#[test]
+fn test_cli_aot_mir_backend_runs_and_matches_vm() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/01_basics.au");
+    let exe = std::env::temp_dir().join(format!(
+        "aurora_cli_mir_{}{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+
+    let clang_available = Command::new("clang")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !clang_available {
+        eprintln!("clang not available; skipping MIR AOT CLI test");
+        return;
+    }
+
+    let compile = Command::new(bin)
+        .arg("aot")
+        .arg(&sample)
+        .arg("--backend")
+        .arg("mir")
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("Failed to execute aurora aot --backend mir");
+    assert!(
+        compile.status.success(),
+        "MIR AOT failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let native = Command::new(&exe)
+        .output()
+        .expect("Failed to run MIR binary");
+    let _ = fs::remove_file(&exe);
+    assert!(
+        native.status.success(),
+        "MIR binary failed:\n{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let vm = Command::new(bin)
+        .arg("run")
+        .arg(&sample)
+        .output()
+        .expect("Failed to run sample on the VM");
+    assert!(vm.status.success());
+
+    let native_stdout = String::from_utf8_lossy(&native.stdout).replace("\r\n", "\n");
+    let vm_stdout = String::from_utf8_lossy(&vm.stdout).replace("\r\n", "\n");
+    assert_eq!(native_stdout, vm_stdout);
+}

@@ -1,0 +1,1312 @@
+//! Lowering from typed MIR to LLVM IR text.
+//!
+//! This is the P1 native path: typed MIR is emitted directly instead of going
+//! through the stack-based bytecode representation. Scalar values use native
+//! LLVM types (`i64`, `double`, `ptr`, ...); the tagged `Av` runtime is used
+//! only at the boundary with the standard library and the print helpers.
+//!
+//! The first slice covers functions, scalar locals, arithmetic, comparisons,
+//! casts, control flow, direct calls, `println` and native runtime calls.
+//! Aggregates (structs, enums, tuples, arrays), `match` and pointer
+//! construction are reported as [`CodegenError::Unsupported`] until the next
+//! P1 slice adds their layout.
+
+use crate::{natives, CodegenError};
+use aurora_mir::{
+    AggregateKind, BinOp, Callee, Constant, Function, MirType, Module, Operand, Place, Projection,
+    Rvalue, Statement, Terminator, UnOp,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+/// Generates LLVM IR for a typed MIR module, optionally targeting a triple.
+pub fn generate_ir(module: &Module, target: Option<&str>) -> Result<String, CodegenError> {
+    Generator::new(module, target).build()
+}
+
+struct Generator<'a> {
+    module: &'a Module,
+    target: Option<String>,
+    function_ids: BTreeMap<String, usize>,
+    strings: Vec<String>,
+    string_ids: BTreeMap<String, usize>,
+    bodies: String,
+}
+
+impl<'a> Generator<'a> {
+    fn new(module: &'a Module, target: Option<&str>) -> Self {
+        Self {
+            module,
+            target: target.map(ToString::to_string),
+            function_ids: BTreeMap::new(),
+            strings: Vec::new(),
+            string_ids: BTreeMap::new(),
+            bodies: String::new(),
+        }
+    }
+
+    fn build(mut self) -> Result<String, CodegenError> {
+        self.assign_ids();
+        self.collect_strings();
+
+        let mut module = String::new();
+        module.push_str("; ModuleID = 'aurora-mir'\n");
+        module.push_str("source_filename = \"aurora\"\n");
+        if let Some(target) = &self.target {
+            let _ = writeln!(module, "target triple = \"{target}\"");
+        }
+        module.push('\n');
+
+        self.write_string_globals(&mut module);
+        Self::write_runtime_declarations(&mut module);
+
+        let mut index = 0;
+        while index < self.module.functions.len() {
+            let function = &self.module.functions[index];
+            let body = FunctionGen {
+                module: self.module,
+                function,
+                id: index + 1,
+                function_ids: &self.function_ids,
+                string_ids: &self.string_ids,
+                local_slots: Vec::new(),
+                allocas: String::new(),
+                body: String::new(),
+                temp_id: 0,
+            }
+            .emit()?;
+            self.bodies.push_str(&body);
+            index += 1;
+        }
+
+        module.push_str(&self.bodies);
+        module.push_str(&self.write_entry_point()?);
+        Ok(module)
+    }
+
+    fn assign_ids(&mut self) {
+        for (index, function) in self.module.functions.iter().enumerate() {
+            self.function_ids.insert(function.name.clone(), index + 1);
+        }
+    }
+
+    fn collect_strings(&mut self) {
+        let mut found = Vec::new();
+        for function in &self.module.functions {
+            for block in &function.blocks {
+                for statement in &block.statements {
+                    if let Statement::Assign { place, value, .. } = statement {
+                        collect_place(place, &mut found);
+                        collect_rvalue(value, &mut found);
+                    }
+                }
+                if let Some(terminator) = &block.terminator {
+                    collect_terminator(terminator, &mut found);
+                }
+            }
+        }
+
+        for text in found {
+            if !self.string_ids.contains_key(&text) {
+                let id = self.strings.len();
+                self.string_ids.insert(text.clone(), id);
+                self.strings.push(text);
+            }
+        }
+    }
+
+    fn write_string_globals(&self, module: &mut String) {
+        for (id, text) in self.strings.iter().enumerate() {
+            let bytes = escaped_c_string(text);
+            let _ = writeln!(
+                module,
+                "@str.{id} = private unnamed_addr constant [{} x i8] c\"{bytes}\"",
+                text.len() + 1
+            );
+        }
+        if !self.strings.is_empty() {
+            module.push('\n');
+        }
+    }
+
+    fn write_runtime_declarations(module: &mut String) {
+        module.push_str("%av = type { i32, i32, i64, double, ptr }\n\n");
+        for declaration in [
+            "declare void @av_nil(ptr)",
+            "declare void @av_int(ptr, i64)",
+            "declare void @av_float(ptr, double)",
+            "declare void @av_bool(ptr, i32)",
+            "declare void @av_string(ptr, ptr)",
+            "declare void @av_ptr(ptr, ptr)",
+            "declare void @av_copy(ptr, ptr)",
+            "declare void @av_print(ptr)",
+            "declare void @av_print_space()",
+            "declare void @av_print_newline()",
+            "declare i32 @av_truthy(ptr)",
+            "declare i64 @av_value_int(ptr)",
+            "declare double @av_value_float(ptr)",
+            "declare ptr @av_value_cstr(ptr)",
+            "declare ptr @av_as_ptr(ptr)",
+            "declare void @av_add(ptr, ptr, ptr)",
+            "declare void @av_equal(ptr, ptr, ptr)",
+            "declare double @llvm.pow.f64(double, double)",
+            "declare float @llvm.pow.f32(float, float)",
+        ] {
+            module.push_str(declaration);
+            module.push('\n');
+        }
+
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, symbol) in natives::NATIVE_FUNCTIONS {
+            if seen.insert(*symbol) {
+                let _ = writeln!(module, "declare void @{symbol}(ptr, ptr, i64)");
+            }
+        }
+        module.push('\n');
+    }
+
+    fn write_entry_point(&self) -> Result<String, CodegenError> {
+        let main_id = self.function_ids.get("main").copied().ok_or_else(|| {
+            CodegenError::Unsupported(
+                "program has no `main` function for the native backend".to_string(),
+            )
+        })?;
+        let main = self.module.function("main").ok_or_else(|| {
+            CodegenError::Unsupported("program has no `main` function".to_string())
+        })?;
+        if !main.params.is_empty() {
+            return Err(CodegenError::Unsupported(
+                "`main` must not take parameters in the native backend".to_string(),
+            ));
+        }
+
+        let return_ty = llvm_value_type(&main.return_ty)?;
+        let call = if return_ty == "void" {
+            format!("  call void @fn.{main_id}()")
+        } else {
+            format!("  %ignored = call {return_ty} @fn.{main_id}()")
+        };
+
+        Ok(format!(
+            "define i32 @main() {{\nentry:\n{call}\n  ret i32 0\n}}\n"
+        ))
+    }
+}
+
+struct FunctionGen<'a> {
+    module: &'a Module,
+    function: &'a Function,
+    id: usize,
+    function_ids: &'a BTreeMap<String, usize>,
+    string_ids: &'a BTreeMap<String, usize>,
+    local_slots: Vec<Option<String>>,
+    allocas: String,
+    body: String,
+    temp_id: usize,
+}
+
+impl FunctionGen<'_> {
+    fn emit(mut self) -> Result<String, CodegenError> {
+        self.declare_locals()?;
+        self.store_parameters()?;
+
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            let _ = writeln!(self.body, "bb{index}:");
+            for statement in &block.statements {
+                self.emit_statement(statement)?;
+            }
+            match &block.terminator {
+                Some(terminator) => self.emit_terminator(terminator)?,
+                None => {
+                    return Err(CodegenError::Unsupported(format!(
+                        "MIR block {index} in `{}` has no terminator",
+                        self.function.name
+                    )));
+                }
+            }
+        }
+
+        let return_ty = llvm_value_type(&self.function.return_ty)?;
+        let mut params = Vec::with_capacity(self.function.params.len());
+        for (index, param) in self.function.params.iter().enumerate() {
+            let ty = llvm_value_type(&self.function.local_ty(*param))?;
+            params.push(format!("{ty} %arg{index}"));
+        }
+
+        Ok(format!(
+            "define {return_ty} @fn.{}({}) {{\nentry:\n{}  br label %bb{}\n{}}}\n\n",
+            self.id,
+            params.join(", "),
+            self.allocas,
+            self.function.entry,
+            self.body
+        ))
+    }
+
+    fn declare_locals(&mut self) -> Result<(), CodegenError> {
+        for (index, local) in self.function.locals.iter().enumerate() {
+            match &local.ty {
+                MirType::Unit | MirType::Never => self.local_slots.push(None),
+                ty => {
+                    let llvm = llvm_value_type(ty)?;
+                    let slot = format!("%_{index}");
+                    let _ = writeln!(self.allocas, "  {slot} = alloca {llvm}");
+                    self.local_slots.push(Some(slot));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn store_parameters(&mut self) -> Result<(), CodegenError> {
+        for (index, param) in self.function.params.iter().enumerate() {
+            let ty = self.function.local_ty(*param);
+            let Some(slot) = self.local_slots.get(*param).and_then(Clone::clone) else {
+                return Err(CodegenError::Unsupported(format!(
+                    "parameter `{}` of `{}` has an unsupported type `{ty}`",
+                    self.function.locals[*param].name, self.function.name
+                )));
+            };
+            let llvm = llvm_value_type(&ty)?;
+            let _ = writeln!(self.allocas, "  store {llvm} %arg{index}, ptr {slot}");
+        }
+        Ok(())
+    }
+
+    fn emit_statement(&mut self, statement: &Statement) -> Result<(), CodegenError> {
+        match statement {
+            Statement::Nop { .. } => Ok(()),
+            Statement::Assign { place, value, .. } => self.emit_assign(place, value),
+        }
+    }
+
+    fn emit_assign(&mut self, place: &Place, value: &Rvalue) -> Result<(), CodegenError> {
+        let dest_ty = self.place_type(place);
+        if matches!(dest_ty, MirType::Unit | MirType::Never) {
+            if matches!(value, Rvalue::Call { .. }) {
+                self.emit_rvalue(value, &dest_ty)?;
+            }
+            return Ok(());
+        }
+
+        let (value, value_ty) = self.emit_rvalue(value, &dest_ty)?;
+        let (ptr, place_ty) = self.place_pointer(place)?;
+        let value = self.coerce(value, &value_ty, &place_ty)?;
+        let _ = writeln!(
+            self.body,
+            "  store {} {value}, ptr {ptr}",
+            llvm_value_type(&place_ty)?
+        );
+        Ok(())
+    }
+
+    fn emit_terminator(&mut self, terminator: &Terminator) -> Result<(), CodegenError> {
+        match terminator {
+            Terminator::Goto(target) => {
+                let _ = writeln!(self.body, "  br label %bb{target}");
+            }
+            Terminator::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let (value, ty) = self.emit_operand(cond)?;
+                let value = self.coerce(value, &ty, &MirType::Bool)?;
+                let _ = writeln!(
+                    self.body,
+                    "  br i1 {value}, label %bb{then_block}, label %bb{else_block}"
+                );
+            }
+            Terminator::SwitchInt {
+                discr,
+                targets,
+                otherwise,
+            } => {
+                let (value, ty) = self.emit_operand(discr)?;
+                let llvm = llvm_value_type(&ty)?;
+                let mut cases = String::new();
+                for (case, target) in targets {
+                    let _ = writeln!(cases, "    {llvm} {case}, label %bb{target}");
+                }
+                let _ = writeln!(
+                    self.body,
+                    "  switch {llvm} {value}, label %bb{otherwise} [\n{cases}  ]"
+                );
+            }
+            Terminator::Return(value) => {
+                if self.function.return_ty.is_unit() {
+                    let _ = writeln!(self.body, "  ret void");
+                } else if let Some(value) = value {
+                    let (operand, ty) = self.emit_operand(value)?;
+                    let operand = self.coerce(operand, &ty, &self.function.return_ty)?;
+                    let _ = writeln!(
+                        self.body,
+                        "  ret {} {operand}",
+                        llvm_value_type(&self.function.return_ty)?
+                    );
+                } else {
+                    return Err(CodegenError::Unsupported(format!(
+                        "function `{}` returns `{}` without a value",
+                        self.function.name, self.function.return_ty
+                    )));
+                }
+            }
+            Terminator::Unreachable => {
+                let _ = writeln!(self.body, "  unreachable");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_rvalue(
+        &mut self,
+        value: &Rvalue,
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        match value {
+            Rvalue::Use(operand) => self.emit_operand(operand),
+            Rvalue::Binary { op, left, right } => self.emit_binary(*op, left, right, dest_ty),
+            Rvalue::Unary { op, operand } => self.emit_unary(*op, operand),
+            Rvalue::Call { callee, args } => self.emit_call(callee, args, dest_ty),
+            Rvalue::Cast { operand, target } => {
+                let (value, from) = self.emit_operand(operand)?;
+                let value = self.coerce(value, &from, target)?;
+                Ok((value, target.clone()))
+            }
+            Rvalue::SizeOf(ty) => Ok((mir_type_size(ty)?.to_string(), MirType::i64())),
+            Rvalue::AlignOf(ty) => Ok((mir_type_align(ty)?.to_string(), MirType::i64())),
+            Rvalue::AddressOf { .. } => Err(CodegenError::Unsupported(
+                "taking an address (`ref`) is not supported by the MIR native backend yet"
+                    .to_string(),
+            )),
+            Rvalue::Aggregate { kind, .. } => Err(CodegenError::Unsupported(format!(
+                "constructing {} is not supported by the MIR native backend yet",
+                describe_aggregate(kind)
+            ))),
+        }
+    }
+
+    fn emit_operand(&mut self, operand: &Operand) -> Result<(String, MirType), CodegenError> {
+        match operand {
+            Operand::Const(value) => self.emit_constant(value),
+            Operand::Copy(place) => {
+                let (ptr, ty) = self.place_pointer(place)?;
+                let temp = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {temp} = load {}, ptr {ptr}",
+                    llvm_value_type(&ty)?
+                );
+                Ok((temp, ty))
+            }
+        }
+    }
+
+    fn emit_constant(&self, value: &Constant) -> Result<(String, MirType), CodegenError> {
+        match value {
+            Constant::Bool(value) => Ok((value.to_string(), MirType::Bool)),
+            Constant::Int(value) => Ok((value.to_string(), MirType::i64())),
+            Constant::UInt(value) => Ok((
+                value.to_string(),
+                MirType::Int {
+                    signed: false,
+                    bits: 64,
+                },
+            )),
+            Constant::Float(value) => Ok((format!("{value:.17e}"), MirType::f64())),
+            Constant::Char(value) => Ok(((u32::from(*value)).to_string(), MirType::Char)),
+            Constant::Str(value) => {
+                let id = self.string_ids.get(value).ok_or_else(|| {
+                    CodegenError::Unsupported(format!("string literal `{value}` escaped interning"))
+                })?;
+                Ok((format!("@str.{id}"), MirType::String))
+            }
+            Constant::Unit => Ok((String::new(), MirType::Unit)),
+            Constant::Nil => Err(CodegenError::Unsupported(
+                "`nil` literals are not supported by the MIR native backend yet".to_string(),
+            )),
+        }
+    }
+
+    fn emit_binary(
+        &mut self,
+        op: BinOp,
+        left: &Operand,
+        right: &Operand,
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        let (left_value, left_ty) = self.emit_operand(left)?;
+        let (right_value, right_ty) = self.emit_operand(right)?;
+
+        if matches!(left_ty, MirType::String) || matches!(right_ty, MirType::String) {
+            return self.emit_string_binary(op, left_value, &left_ty, right_value, &right_ty);
+        }
+
+        let target = if dest_ty.is_numeric() {
+            dest_ty.clone()
+        } else {
+            MirType::promote_numeric(&left_ty, &right_ty)
+        };
+
+        match target {
+            MirType::Int { signed, bits } => self.emit_integer_binary(
+                op,
+                left_value,
+                &left_ty,
+                right_value,
+                &right_ty,
+                &MirType::Int { signed, bits },
+            ),
+            MirType::Float { bits } => self.emit_float_binary(
+                op,
+                left_value,
+                &left_ty,
+                right_value,
+                &right_ty,
+                &MirType::Float { bits },
+            ),
+            MirType::Bool => match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let left = self.coerce(left_value, &left_ty, &MirType::Bool)?;
+                    let right = self.coerce(right_value, &right_ty, &MirType::Bool)?;
+                    let temp = self.temp();
+                    let instruction = if op == BinOp::Eq { "eq" } else { "ne" };
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = icmp {instruction} i1 {left}, {right}"
+                    );
+                    Ok((temp, MirType::Bool))
+                }
+                _ => Err(CodegenError::Unsupported(format!(
+                    "operator `{}` is not defined for `bool`",
+                    op.as_str()
+                ))),
+            },
+            other => Err(CodegenError::Unsupported(format!(
+                "operator `{}` is not supported for MIR type `{other}`",
+                op.as_str()
+            ))),
+        }
+    }
+
+    fn emit_string_binary(
+        &mut self,
+        op: BinOp,
+        left_value: String,
+        left_ty: &MirType,
+        right_value: String,
+        right_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        match op {
+            BinOp::Add => {
+                let left = self.box_value(left_value, left_ty)?;
+                let right = self.box_value(right_value, right_ty)?;
+                let out = self.av_slot();
+                let _ = writeln!(
+                    self.body,
+                    "  call void @av_add(ptr {out}, ptr {left}, ptr {right})"
+                );
+                let value = self.unbox(&out, &MirType::String)?;
+                Ok((value, MirType::String))
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let left = self.box_value(left_value, left_ty)?;
+                let right = self.box_value(right_value, right_ty)?;
+                let out = self.av_slot();
+                let _ = writeln!(
+                    self.body,
+                    "  call void @av_equal(ptr {out}, ptr {left}, ptr {right})"
+                );
+                let value = self.unbox(&out, &MirType::Bool)?;
+                if op == BinOp::Eq {
+                    Ok((value, MirType::Bool))
+                } else {
+                    let temp = self.temp();
+                    let _ = writeln!(self.body, "  {temp} = xor i1 {value}, true");
+                    Ok((temp, MirType::Bool))
+                }
+            }
+            _ => Err(CodegenError::Unsupported(format!(
+                "operator `{}` is not supported for `string`",
+                op.as_str()
+            ))),
+        }
+    }
+
+    fn emit_integer_binary(
+        &mut self,
+        op: BinOp,
+        left_value: String,
+        left_ty: &MirType,
+        right_value: String,
+        right_ty: &MirType,
+        target: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        let MirType::Int { signed, bits } = target.clone() else {
+            return Err(CodegenError::Unsupported(format!(
+                "expected an integer target, found `{target}`"
+            )));
+        };
+        let ty = target.clone();
+        let left = self.coerce(left_value, left_ty, &ty)?;
+        let right = self.coerce(right_value, right_ty, &ty)?;
+
+        let comparison = match op {
+            BinOp::Eq => Some("eq"),
+            BinOp::Ne => Some("ne"),
+            BinOp::Lt if signed => Some("slt"),
+            BinOp::Lt => Some("ult"),
+            BinOp::Le if signed => Some("sle"),
+            BinOp::Le => Some("ule"),
+            BinOp::Gt if signed => Some("sgt"),
+            BinOp::Gt => Some("ugt"),
+            BinOp::Ge if signed => Some("sge"),
+            BinOp::Ge => Some("uge"),
+            _ => None,
+        };
+        if let Some(predicate) = comparison {
+            let temp = self.temp();
+            let _ = writeln!(
+                self.body,
+                "  {temp} = icmp {predicate} i{bits} {left}, {right}"
+            );
+            return Ok((temp, MirType::Bool));
+        }
+
+        let instruction = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div if signed => "sdiv",
+            BinOp::Div => "udiv",
+            BinOp::Rem if signed => "srem",
+            BinOp::Rem => "urem",
+            BinOp::BitAnd => "and",
+            BinOp::BitOr => "or",
+            BinOp::BitXor => "xor",
+            BinOp::Shl => "shl",
+            BinOp::Shr if signed => "ashr",
+            BinOp::Shr => "lshr",
+            _ => {
+                return Err(CodegenError::Unsupported(format!(
+                    "operator `{}` is not supported for `i{bits}`",
+                    op.as_str()
+                )));
+            }
+        };
+
+        let temp = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {temp} = {instruction} i{bits} {left}, {right}"
+        );
+        Ok((temp, ty))
+    }
+
+    fn emit_float_binary(
+        &mut self,
+        op: BinOp,
+        left_value: String,
+        left_ty: &MirType,
+        right_value: String,
+        right_ty: &MirType,
+        target: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        let ty = target.clone();
+        let MirType::Float { bits } = target else {
+            return Err(CodegenError::Unsupported(format!(
+                "expected a float target, found `{target}`"
+            )));
+        };
+        let bits = *bits;
+        let left = self.coerce(left_value, left_ty, &ty)?;
+        let right = self.coerce(right_value, right_ty, &ty)?;
+        let llvm = llvm_value_type(&ty)?;
+
+        let comparison = match op {
+            BinOp::Eq => Some("oeq"),
+            BinOp::Ne => Some("one"),
+            BinOp::Lt => Some("olt"),
+            BinOp::Le => Some("ole"),
+            BinOp::Gt => Some("ogt"),
+            BinOp::Ge => Some("oge"),
+            _ => None,
+        };
+        if let Some(predicate) = comparison {
+            let temp = self.temp();
+            let _ = writeln!(
+                self.body,
+                "  {temp} = fcmp {predicate} {llvm} {left}, {right}"
+            );
+            return Ok((temp, MirType::Bool));
+        }
+
+        if op == BinOp::Pow {
+            let temp = self.temp();
+            let _ = writeln!(
+                self.body,
+                "  {temp} = call {llvm} @llvm.pow.f{bits}({llvm} {left}, {llvm} {right})"
+            );
+            return Ok((temp, ty));
+        }
+
+        let instruction = match op {
+            BinOp::Add => "fadd",
+            BinOp::Sub => "fsub",
+            BinOp::Mul => "fmul",
+            BinOp::Div => "fdiv",
+            BinOp::Rem => "frem",
+            _ => {
+                return Err(CodegenError::Unsupported(format!(
+                    "operator `{}` is not supported for `f{bits}`",
+                    op.as_str()
+                )));
+            }
+        };
+
+        let temp = self.temp();
+        let _ = writeln!(self.body, "  {temp} = {instruction} {llvm} {left}, {right}");
+        Ok((temp, ty))
+    }
+
+    fn emit_unary(
+        &mut self,
+        op: UnOp,
+        operand: &Operand,
+    ) -> Result<(String, MirType), CodegenError> {
+        let (value, ty) = self.emit_operand(operand)?;
+        match op {
+            UnOp::Neg => match &ty {
+                MirType::Int { signed, bits } => {
+                    let target = MirType::Int {
+                        signed: *signed,
+                        bits: *bits,
+                    };
+                    let value = self.coerce(value, &ty, &target)?;
+                    let temp = self.temp();
+                    let _ = writeln!(self.body, "  {temp} = sub i{bits} 0, {value}");
+                    Ok((temp, target))
+                }
+                MirType::Float { bits } => {
+                    let target = MirType::Float { bits: *bits };
+                    let value = self.coerce(value, &ty, &target)?;
+                    let temp = self.temp();
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = fneg {} {value}",
+                        llvm_value_type(&target)?
+                    );
+                    Ok((temp, target))
+                }
+                other => Err(CodegenError::Unsupported(format!(
+                    "unary `-` is not supported for `{other}`"
+                ))),
+            },
+            UnOp::Not => {
+                let value = self.coerce(value, &ty, &MirType::Bool)?;
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = xor i1 {value}, true");
+                Ok((temp, MirType::Bool))
+            }
+            UnOp::BitNot => match &ty {
+                MirType::Int { signed, bits } => {
+                    let target = MirType::Int {
+                        signed: *signed,
+                        bits: *bits,
+                    };
+                    let value = self.coerce(value, &ty, &target)?;
+                    let temp = self.temp();
+                    let _ = writeln!(self.body, "  {temp} = xor i{bits} {value}, -1");
+                    Ok((temp, target))
+                }
+                other => Err(CodegenError::Unsupported(format!(
+                    "unary `~` is not supported for `{other}`"
+                ))),
+            },
+            UnOp::Deref => Err(CodegenError::Unsupported(
+                "explicit dereference is not supported by the MIR native backend yet".to_string(),
+            )),
+        }
+    }
+
+    fn emit_call(
+        &mut self,
+        callee: &Callee,
+        args: &[Operand],
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        match callee {
+            Callee::Function(name) => self.emit_function_call(name, args, dest_ty),
+            Callee::Method { name, .. } => Err(CodegenError::Unsupported(format!(
+                "method call `{name}` is not supported by the MIR native backend yet"
+            ))),
+            Callee::Intrinsic(name) => Err(CodegenError::Unsupported(format!(
+                "intrinsic `{name}` is not supported by the MIR native backend yet"
+            ))),
+        }
+    }
+
+    fn emit_function_call(
+        &mut self,
+        name: &str,
+        args: &[Operand],
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        if name == "println" || name == "print" {
+            self.emit_print(args, name == "println")?;
+            return Ok((String::new(), MirType::Unit));
+        }
+
+        if let Some(id) = self.function_ids.get(name).copied() {
+            let function = self
+                .module
+                .function(name)
+                .expect("id map only holds known functions");
+            if args.len() != function.params.len() {
+                return Err(CodegenError::Unsupported(format!(
+                    "call to `{name}` passes {} arguments but the function takes {}",
+                    args.len(),
+                    function.params.len()
+                )));
+            }
+
+            let mut arguments = Vec::with_capacity(args.len());
+            for (arg, param) in args.iter().zip(&function.params) {
+                let param_ty = function.local_ty(*param);
+                let (value, ty) = self.emit_operand(arg)?;
+                let value = self.coerce(value, &ty, &param_ty)?;
+                arguments.push(format!("{} {value}", llvm_value_type(&param_ty)?));
+            }
+
+            let return_ty = llvm_value_type(&function.return_ty)?;
+            if return_ty == "void" {
+                let _ = writeln!(self.body, "  call void @fn.{id}({})", arguments.join(", "));
+                Ok((String::new(), MirType::Unit))
+            } else {
+                let temp = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {temp} = call {return_ty} @fn.{id}({})",
+                    arguments.join(", ")
+                );
+                Ok((temp, function.return_ty.clone()))
+            }
+        } else {
+            let native_name = name.replace('.', "::");
+            let Some(symbol) = natives::symbol(&native_name) else {
+                return Err(CodegenError::Unsupported(format!(
+                    "call to `{name}` is not supported by the MIR native backend"
+                )));
+            };
+            self.emit_native_call(symbol, args, dest_ty)
+        }
+    }
+
+    fn emit_native_call(
+        &mut self,
+        symbol: &str,
+        args: &[Operand],
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        let out = self.av_slot();
+        if args.is_empty() {
+            let _ = writeln!(
+                self.body,
+                "  call void @{symbol}(ptr {out}, ptr null, i64 0)"
+            );
+        } else {
+            let array = self.temp();
+            let _ = writeln!(self.body, "  {array} = alloca [{} x %av]", args.len());
+            for (index, arg) in args.iter().enumerate() {
+                let (value, ty) = self.emit_operand(arg)?;
+                let boxed = self.box_value(value, &ty)?;
+                let element = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {element} = getelementptr [{} x %av], ptr {array}, i64 0, i64 {index}",
+                    args.len()
+                );
+                let _ = writeln!(
+                    self.body,
+                    "  call void @av_copy(ptr {element}, ptr {boxed})"
+                );
+            }
+            let _ = writeln!(
+                self.body,
+                "  call void @{symbol}(ptr {out}, ptr {array}, i64 {})",
+                args.len()
+            );
+        }
+
+        let value = self.unbox(&out, dest_ty)?;
+        Ok((value, dest_ty.clone()))
+    }
+
+    fn emit_print(&mut self, args: &[Operand], newline: bool) -> Result<(), CodegenError> {
+        for (index, arg) in args.iter().enumerate() {
+            if index > 0 {
+                let _ = writeln!(self.body, "  call void @av_print_space()");
+            }
+            let (value, ty) = self.emit_operand(arg)?;
+            let boxed = self.box_value(value, &ty)?;
+            let _ = writeln!(self.body, "  call void @av_print(ptr {boxed})");
+        }
+        if newline {
+            let _ = writeln!(self.body, "  call void @av_print_newline()");
+        }
+        Ok(())
+    }
+
+    fn box_value(&mut self, value: String, ty: &MirType) -> Result<String, CodegenError> {
+        let slot = self.av_slot();
+        match ty {
+            MirType::Bool => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = zext i1 {value} to i32");
+                let _ = writeln!(self.body, "  call void @av_bool(ptr {slot}, i32 {temp})");
+            }
+            MirType::Int { .. } | MirType::Char => {
+                let value = self.coerce(value, ty, &MirType::i64())?;
+                let _ = writeln!(self.body, "  call void @av_int(ptr {slot}, i64 {value})");
+            }
+            MirType::Float { .. } => {
+                let value = self.coerce(value, ty, &MirType::f64())?;
+                let _ = writeln!(
+                    self.body,
+                    "  call void @av_float(ptr {slot}, double {value})"
+                );
+            }
+            MirType::String => {
+                let _ = writeln!(self.body, "  call void @av_string(ptr {slot}, ptr {value})");
+            }
+            MirType::Ptr { .. } => {
+                let _ = writeln!(self.body, "  call void @av_ptr(ptr {slot}, ptr {value})");
+            }
+            MirType::Unit | MirType::Never => {
+                let _ = writeln!(self.body, "  call void @av_nil(ptr {slot})");
+            }
+            other => {
+                return Err(CodegenError::Unsupported(format!(
+                    "values of type `{other}` cannot be passed to the runtime yet"
+                )));
+            }
+        }
+        Ok(slot)
+    }
+
+    fn unbox(&mut self, slot: &str, ty: &MirType) -> Result<String, CodegenError> {
+        match ty {
+            MirType::Unit | MirType::Never => Ok(String::new()),
+            MirType::Bool => {
+                let value = self.temp();
+                let _ = writeln!(self.body, "  {value} = call i32 @av_truthy(ptr {slot})");
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = icmp ne i32 {value}, 0");
+                Ok(temp)
+            }
+            MirType::Int { bits, .. } => {
+                let value = self.temp();
+                let _ = writeln!(self.body, "  {value} = call i64 @av_value_int(ptr {slot})");
+                if *bits == 64 {
+                    Ok(value)
+                } else {
+                    let temp = self.temp();
+                    let _ = writeln!(self.body, "  {temp} = trunc i64 {value} to i{bits}");
+                    Ok(temp)
+                }
+            }
+            MirType::Char => {
+                let value = self.temp();
+                let _ = writeln!(self.body, "  {value} = call i64 @av_value_int(ptr {slot})");
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = trunc i64 {value} to i32");
+                Ok(temp)
+            }
+            MirType::Float { bits } => {
+                let value = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {value} = call double @av_value_float(ptr {slot})"
+                );
+                if *bits == 64 {
+                    Ok(value)
+                } else {
+                    let temp = self.temp();
+                    let _ = writeln!(self.body, "  {temp} = fptrunc double {value} to float");
+                    Ok(temp)
+                }
+            }
+            MirType::String => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = call ptr @av_value_cstr(ptr {slot})");
+                Ok(temp)
+            }
+            MirType::Ptr { .. } => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = call ptr @av_as_ptr(ptr {slot})");
+                Ok(temp)
+            }
+            other => Err(CodegenError::Unsupported(format!(
+                "values of type `{other}` cannot be returned from the runtime yet"
+            ))),
+        }
+    }
+
+    fn coerce(
+        &mut self,
+        value: String,
+        from: &MirType,
+        to: &MirType,
+    ) -> Result<String, CodegenError> {
+        if from == to {
+            return Ok(value);
+        }
+
+        match (from, to) {
+            (MirType::Bool, MirType::Int { bits, .. }) => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = zext i1 {value} to i{bits}");
+                Ok(temp)
+            }
+            (MirType::Bool, MirType::Float { .. }) => {
+                let float_ty = llvm_value_type(to)?;
+                let wide = self.temp();
+                let _ = writeln!(self.body, "  {wide} = zext i1 {value} to i32");
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = uitofp i32 {wide} to {float_ty}");
+                Ok(temp)
+            }
+            (
+                MirType::Int {
+                    signed,
+                    bits: from_bits,
+                },
+                MirType::Int { bits, .. },
+            ) => {
+                let temp = self.temp();
+                if from_bits == bits {
+                    return Ok(value);
+                } else if from_bits > bits {
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = trunc i{from_bits} {value} to i{bits}"
+                    );
+                } else if *signed {
+                    let _ = writeln!(self.body, "  {temp} = sext i{from_bits} {value} to i{bits}");
+                } else {
+                    let _ = writeln!(self.body, "  {temp} = zext i{from_bits} {value} to i{bits}");
+                }
+                Ok(temp)
+            }
+            (
+                MirType::Int {
+                    bits: from_bits,
+                    signed,
+                },
+                MirType::Float { .. },
+            ) => {
+                let float_ty = llvm_value_type(to)?;
+                let temp = self.temp();
+                let instruction = if *signed { "sitofp" } else { "uitofp" };
+                let _ = writeln!(
+                    self.body,
+                    "  {temp} = {instruction} i{from_bits} {value} to {float_ty}"
+                );
+                Ok(temp)
+            }
+            (MirType::Float { bits: from_bits }, MirType::Float { bits: to_bits }) => {
+                let from_llvm = llvm_value_type(from)?;
+                let to_llvm = llvm_value_type(to)?;
+                let temp = self.temp();
+                if from_bits > to_bits {
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = fptrunc {from_llvm} {value} to {to_llvm}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = fpext {from_llvm} {value} to {to_llvm}"
+                    );
+                }
+                Ok(temp)
+            }
+            (MirType::Float { .. }, MirType::Int { bits, signed }) => {
+                let from_llvm = llvm_value_type(from)?;
+                let temp = self.temp();
+                let instruction = if *signed { "fptosi" } else { "fptoui" };
+                let _ = writeln!(
+                    self.body,
+                    "  {temp} = {instruction} {from_llvm} {value} to i{bits}"
+                );
+                Ok(temp)
+            }
+            (
+                MirType::Int {
+                    bits: from_bits, ..
+                },
+                MirType::Char,
+            ) => {
+                let temp = self.temp();
+                match *from_bits {
+                    32 => Ok(value),
+                    bits if bits > 32 => {
+                        let _ = writeln!(self.body, "  {temp} = trunc i{bits} {value} to i32");
+                        Ok(temp)
+                    }
+                    bits => {
+                        let _ = writeln!(self.body, "  {temp} = zext i{bits} {value} to i32");
+                        Ok(temp)
+                    }
+                }
+            }
+            (MirType::Char, MirType::Int { bits, .. }) => {
+                let temp = self.temp();
+                match *bits {
+                    32 => Ok(value),
+                    bits if bits < 32 => {
+                        let _ = writeln!(self.body, "  {temp} = trunc i32 {value} to i{bits}");
+                        Ok(temp)
+                    }
+                    bits => {
+                        let _ = writeln!(self.body, "  {temp} = zext i32 {value} to i{bits}");
+                        Ok(temp)
+                    }
+                }
+            }
+            (MirType::Char, MirType::Float { .. }) => {
+                let float_ty = llvm_value_type(to)?;
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = uitofp i32 {value} to {float_ty}");
+                Ok(temp)
+            }
+            (MirType::Int { bits, .. }, MirType::Bool) => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = icmp ne i{bits} {value}, 0");
+                Ok(temp)
+            }
+            (MirType::Char, MirType::Bool) => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = icmp ne i32 {value}, 0");
+                Ok(temp)
+            }
+            (MirType::Float { .. }, MirType::Bool) => {
+                let temp = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {temp} = fcmp une {} {value}, 0.000000e+00",
+                    llvm_value_type(from)?
+                );
+                Ok(temp)
+            }
+            (MirType::String, MirType::String) | (MirType::Ptr { .. }, MirType::Ptr { .. }) => {
+                Ok(value)
+            }
+            _ => Err(CodegenError::Unsupported(format!(
+                "cannot convert `{from}` to `{to}` in the MIR native backend"
+            ))),
+        }
+    }
+
+    fn place_type(&self, place: &Place) -> MirType {
+        let mut ty = self.function.local_ty(place.local);
+        for projection in &place.projections {
+            ty = match projection {
+                Projection::Deref => match ty {
+                    MirType::Ptr { inner, .. } => *inner,
+                    _ => MirType::Unknown,
+                },
+                Projection::Index(_) => match ty {
+                    MirType::Array { element, .. } => *element,
+                    MirType::Ptr { inner, .. } => *inner,
+                    _ => MirType::Unknown,
+                },
+                Projection::Field(name) => match &ty {
+                    MirType::Struct(struct_name) => self
+                        .module
+                        .struct_def(struct_name)
+                        .and_then(|definition| {
+                            definition
+                                .fields
+                                .iter()
+                                .find(|field| &field.name == name)
+                                .map(|field| field.ty.clone())
+                        })
+                        .unwrap_or(MirType::Unknown),
+                    _ => MirType::Unknown,
+                },
+            };
+        }
+        ty
+    }
+
+    fn place_pointer(&mut self, place: &Place) -> Result<(String, MirType), CodegenError> {
+        let mut ty = self.function.local_ty(place.local);
+        let mut pointer = self
+            .local_slots
+            .get(place.local)
+            .and_then(Clone::clone)
+            .ok_or_else(|| {
+                CodegenError::Unsupported(format!(
+                    "local `_{}` in `{}` has no runtime storage",
+                    place.local, self.function.name
+                ))
+            })?;
+
+        for projection in &place.projections {
+            match projection {
+                Projection::Deref => {
+                    let MirType::Ptr { inner, .. } = ty else {
+                        return Err(CodegenError::Unsupported(format!(
+                            "cannot dereference MIR type `{ty}`"
+                        )));
+                    };
+                    let temp = self.temp();
+                    let _ = writeln!(self.body, "  {temp} = load ptr, ptr {pointer}");
+                    pointer = temp;
+                    ty = *inner;
+                }
+                Projection::Field(name) => {
+                    return Err(CodegenError::Unsupported(format!(
+                        "field projection `.{name}` is not supported by the MIR native backend yet"
+                    )));
+                }
+                Projection::Index(_) => {
+                    return Err(CodegenError::Unsupported(
+                        "index projection is not supported by the MIR native backend yet"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok((pointer, ty))
+    }
+
+    fn temp(&mut self) -> String {
+        let name = format!("%t{}", self.temp_id);
+        self.temp_id += 1;
+        name
+    }
+
+    fn av_slot(&mut self) -> String {
+        let temp = self.temp();
+        let _ = writeln!(self.body, "  {temp} = alloca %av");
+        temp
+    }
+}
+
+fn llvm_value_type(ty: &MirType) -> Result<String, CodegenError> {
+    match ty {
+        MirType::Unit | MirType::Never => Ok("void".to_string()),
+        MirType::Bool => Ok("i1".to_string()),
+        MirType::Int { bits, .. } if *bits > 0 && *bits <= 128 => Ok(format!("i{bits}")),
+        MirType::Float { bits: 32 } => Ok("float".to_string()),
+        MirType::Float { bits: 64 } => Ok("double".to_string()),
+        MirType::Char => Ok("i32".to_string()),
+        MirType::String | MirType::Ptr { .. } => Ok("ptr".to_string()),
+        MirType::Unknown => Err(CodegenError::Unsupported(
+            "cannot emit LLVM for an unresolved MIR type".to_string(),
+        )),
+        other => Err(CodegenError::Unsupported(format!(
+            "MIR type `{other}` is not supported by the native backend yet"
+        ))),
+    }
+}
+
+fn mir_type_size(ty: &MirType) -> Result<u64, CodegenError> {
+    match ty {
+        MirType::Bool => Ok(1),
+        MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
+        MirType::Char => Ok(4),
+        MirType::String | MirType::Ptr { .. } => Ok(8),
+        other => Err(CodegenError::Unsupported(format!(
+            "`sizeof` is not supported for MIR type `{other}` yet"
+        ))),
+    }
+}
+
+fn mir_type_align(ty: &MirType) -> Result<u64, CodegenError> {
+    mir_type_size(ty)
+}
+
+fn describe_aggregate(kind: &AggregateKind) -> String {
+    match kind {
+        AggregateKind::Struct(name) => format!("struct `{name}`"),
+        AggregateKind::EnumVariant {
+            enum_name, variant, ..
+        } => format!("enum variant `{enum_name}.{variant}`"),
+        AggregateKind::Tuple => "a tuple".to_string(),
+        AggregateKind::Array => "an array".to_string(),
+        AggregateKind::Range => "a range".to_string(),
+    }
+}
+
+fn escaped_c_string(text: &str) -> String {
+    let mut output = String::with_capacity(text.len() + 1);
+    for byte in text.bytes().chain(std::iter::once(0)) {
+        if byte == b'"' || byte == b'\\' || !byte.is_ascii_graphic() && byte != b' ' {
+            let _ = write!(output, "\\{byte:02X}");
+        } else {
+            output.push(char::from(byte));
+        }
+    }
+    output
+}
+
+fn collect_place(place: &Place, out: &mut Vec<String>) {
+    for projection in &place.projections {
+        if let Projection::Index(operand) = projection {
+            collect_operand(operand, out);
+        }
+    }
+}
+
+fn collect_operand(operand: &Operand, out: &mut Vec<String>) {
+    match operand {
+        Operand::Const(Constant::Str(text)) => out.push(text.clone()),
+        Operand::Const(_) => {}
+        Operand::Copy(place) => collect_place(place, out),
+    }
+}
+
+fn collect_rvalue(value: &Rvalue, out: &mut Vec<String>) {
+    match value {
+        Rvalue::Use(operand) | Rvalue::Unary { operand, .. } | Rvalue::Cast { operand, .. } => {
+            collect_operand(operand, out);
+        }
+        Rvalue::Binary { left, right, .. } => {
+            collect_operand(left, out);
+            collect_operand(right, out);
+        }
+        Rvalue::Call { callee, args } => {
+            if let Callee::Method { receiver, .. } = callee {
+                collect_operand(receiver, out);
+            }
+            for arg in args {
+                collect_operand(arg, out);
+            }
+        }
+        Rvalue::AddressOf { place, .. } => collect_place(place, out),
+        Rvalue::Aggregate { fields, .. } => {
+            for field in fields {
+                collect_operand(field, out);
+            }
+        }
+        Rvalue::SizeOf(_) | Rvalue::AlignOf(_) => {}
+    }
+}
+
+fn collect_terminator(terminator: &Terminator, out: &mut Vec<String>) {
+    match terminator {
+        Terminator::Goto(_) | Terminator::Unreachable => {}
+        Terminator::If { cond, .. } | Terminator::SwitchInt { discr: cond, .. } => {
+            collect_operand(cond, out);
+        }
+        Terminator::Return(value) => {
+            if let Some(value) = value {
+                collect_operand(value, out);
+            }
+        }
+    }
+}

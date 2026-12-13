@@ -7,7 +7,7 @@ mod migrate;
 mod repl;
 
 use clap::Parser as ClapParser;
-use cli::{Cli, Commands};
+use cli::{AotBackend, Cli, Commands};
 use repl::Repl;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ fn main() {
             target,
             lto,
             emit_llvm,
+            backend,
         }) => aot_file(
             &file,
             output.as_deref(),
@@ -39,6 +40,7 @@ fn main() {
             target.as_deref(),
             lto,
             emit_llvm,
+            backend,
         ),
         Some(Commands::Mir { file }) => mir_file(&file),
         Some(Commands::Check { file, json }) => check_file(&file, json),
@@ -306,6 +308,7 @@ fn aot_file(
     target: Option<&str>,
     lto: bool,
     emit_llvm: bool,
+    backend: AotBackend,
 ) -> i32 {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
@@ -366,7 +369,12 @@ fn aot_file(
     );
 
     if emit_llvm {
-        match aurora_codegen::generate_ir(&program, target) {
+        let generated = match backend {
+            AotBackend::Bytecode => aurora_codegen::generate_ir(&program, target),
+            AotBackend::Mir => aurora_codegen::lower_to_mir(&program)
+                .and_then(|module| aurora_codegen::generate_mir_ir(&module, target)),
+        };
+        match generated {
             Ok(ir) => {
                 let ir_path = output_path.with_extension("ll");
                 if let Err(err) = fs::write(&ir_path, ir) {
@@ -388,12 +396,21 @@ fn aot_file(
         lto,
     };
 
-    match aurora_codegen::compile_native(&program, &output_path, &options) {
+    let compiled = match backend {
+        AotBackend::Bytecode => aurora_codegen::compile_native(&program, &output_path, &options),
+        AotBackend::Mir => aurora_codegen::compile_native_via_mir(&program, &output_path, &options),
+    };
+
+    match compiled {
         Ok(()) => {
             println!(
-                "Compiled '{}' -> '{}' (native AOT, -O{}, lto={lto})",
+                "Compiled '{}' -> '{}' (native AOT via {}, -O{}, lto={lto})",
                 path.display(),
                 output_path.display(),
+                match backend {
+                    AotBackend::Bytecode => "bytecode",
+                    AotBackend::Mir => "MIR",
+                },
                 opt.min(3)
             );
             0

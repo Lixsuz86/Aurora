@@ -1,7 +1,17 @@
 //! CLI argument parsing and definitions using Clap.
 
-use clap::{Parser as ClapParser, Subcommand};
+use clap::{Parser as ClapParser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+/// Native code generation pipeline selected by `aurora aot`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum AotBackend {
+    /// Existing bytecode-to-LLVM backend (default while MIR parity is built).
+    #[default]
+    Bytecode,
+    /// Typed MIR-to-LLVM pipeline (P1, scalar subset).
+    Mir,
+}
 
 #[derive(ClapParser, Debug)]
 #[command(
@@ -66,6 +76,9 @@ pub enum Commands {
         /// Also write the generated LLVM IR next to the output
         #[arg(long)]
         emit_llvm: bool,
+        /// Code generation pipeline
+        #[arg(long, value_enum, default_value_t = AotBackend::Bytecode)]
+        backend: AotBackend,
     },
 
     /// Lower a source file to typed MIR and print it

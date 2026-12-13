@@ -121,6 +121,9 @@ cargo run -p aurora-cli -- migrate examples/
 # LLVM tabanlı native derleme (clang gerekir)
 cargo run -p aurora-cli -- aot examples/fibonacci.au -O 3 --lto
 
+# Deneysel tipli MIR backend'i (skaler alt küme)
+cargo run -p aurora-cli -- aot examples/fibonacci.au --backend mir -o fib
+
 # Üretilen LLVM IR'yi de sakla
 cargo run -p aurora-cli -- aot examples/fibonacci.au --emit-llvm
 ```

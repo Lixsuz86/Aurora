@@ -112,14 +112,32 @@ def abs(_0: i64) -> i64 {
 }
 ```
 
+## Native backend (P1.3)
+
+Tipli MIR doğrudan LLVM IR'a indirgenebilir. İlk dilim skaler değerleri
+native LLVM tipleriyle (`iN`, `float`/`double`, `i1`, `ptr`) taşır; `%av`
+kutulaması yalnızca runtime sınırında (`println`, `av_*` yardımcıları)
+kullanılır. Bu yol opt-in'dir; varsayılan hâlâ bytecode backend'idir.
+
+```bash
+cargo run -p aurora-cli -- aot examples/fibonacci.au --backend mir -o fib
+cargo run -p aurora-cli -- aot examples/fibonacci.au --backend mir --emit-llvm
+```
+
+İlk dilim fonksiyonları, skaler local'leri, aritmetiği, karşılaştırmaları,
+cast'leri, `if`/`while`/`loop` kontrol akışını, doğrudan çağrıları,
+`println`/`print` ve stdlib native çağrılarını kapsar. Struct/enum/tuple/
+array aggregate'leri, alan/indeks projeksiyonları ve `match` henüz
+`Unsupported` olarak raporlanır.
+
 ## Sonraki adım
 
 P1'in devamı:
 
-1. MIR→LLVM indirgemesi; `aurora aot` yolunu MIR üzerinden çalıştırmak.
-2. VM ve native için diferansiyel testler (aynı program, aynı çıktı).
-3. `match`, lambda ve dizi iterasyonu indirgemesi.
-4. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
+1. Aggregate layout ve alan/indeks projeksiyonlarının LLVM'e taşınması.
+2. `match`, lambda ve dizi iterasyonu indirgemesi.
+3. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
+4. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.
 
 Kendi x86-64 backend'i (P2), MIR oturduktan sonra aynı temsil üzerinden
 başlayacaktır.
