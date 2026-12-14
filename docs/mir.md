@@ -65,11 +65,14 @@ temsil oturduktan sonra eklenebilir.
 - `enum` unit/tuple/struct varyantları
 - dizi/tuple/range aggregate'leri, `as` cast, `sizeof` / `alignof`
 - `ref` / `ref mut` ve pointer indeksleme/projeksiyonları
+- `match`: literal, wildcard, değişken bağlama, tuple/struct enum
+  varyantları ve guard'lar. Enum etiketi `Discriminant`, varyant payload'ı
+  `Downcast` projeksiyonu ile okunur.
 
 Henüz indirgenmeyenler açık `LowerError` üretir:
 
-- `match` (ilk dilimde planlı olarak sonraki adım)
 - lambda'lar
+- string literal desenleri
 - dizi/destructuring tabanlı `for` (yalnızca range destekleniyor)
 
 ## Doğrulayıcı
@@ -128,17 +131,22 @@ cargo run -p aurora-cli -- aot examples/fibonacci.au --backend mir --emit-llvm
 cast'leri, `if`/`while`/`loop` kontrol akışını, doğrudan çağrıları,
 `println`/`print` ve stdlib native çağrılarını kapsar. Struct, tuple ve
 sabit boyutlu array'ler LLVM literal aggregate tipleriyle taşınır; alan ve
-indeks projeksiyonları GEP ile üretilir. Enum varyantları ve `match` henüz
-`Unsupported` olarak raporlanır.
+indeks projeksiyonları GEP ile üretilir.
+
+Enum'lar `{ i32, [N x i64] }` olarak temsil edilir: etiket ilk alanda,
+varyant payload'ı kelime boyutunda hizalanmış dizide durur. `match`, etiket
+karşılaştırmalarına ve varyant payload projeksiyonlarına indirgenir. Payload
+alanları şimdilik yalnızca kelimeye sığan skaler/pointer tipleri olabilir;
+string literal desenleri ve iç içe aggregate payload'ları `Unsupported`
+olarak raporlanır.
 
 ## Sonraki adım
 
 P1'in devamı:
 
-1. Aggregate layout ve alan/indeks projeksiyonlarının LLVM'e taşınması.
-2. `match`, lambda ve dizi iterasyonu indirgemesi.
-3. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
-4. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.
+1. Lambda ve dizi iterasyonu indirgemesi.
+2. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
+3. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.
 
 Kendi x86-64 backend'i (P2), MIR oturduktan sonra aynı temsil üzerinden
 başlayacaktır.

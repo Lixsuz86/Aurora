@@ -160,7 +160,74 @@ impl Signatures {
             }
         }
 
+        signatures.normalize_named_types();
+
         signatures
+    }
+
+    fn resolve_type(&self, ty: &TypeExpr, type_params: &[String]) -> MirType {
+        let mut resolved = resolve_type_expr(ty, type_params);
+        self.normalize_named_type(&mut resolved);
+        resolved
+    }
+
+    fn normalize_named_type(&self, ty: &mut MirType) {
+        match ty {
+            MirType::Struct(name) => {
+                if self.enums.iter().any(|item| &item.name == name) {
+                    let name = name.clone();
+                    *ty = MirType::Enum(name);
+                }
+            }
+            MirType::Ptr { inner, .. } | MirType::Optional(inner) | MirType::Range(inner) => {
+                self.normalize_named_type(inner);
+            }
+            MirType::Array { element, .. } => self.normalize_named_type(element),
+            MirType::Tuple(items) => {
+                for item in items {
+                    self.normalize_named_type(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn normalize_named_types(&mut self) {
+        let enum_names: Vec<String> = self.enums.iter().map(|item| item.name.clone()).collect();
+        for signature in self.functions.values_mut() {
+            for ty in &mut signature.params {
+                normalize_named_type_free(ty, &enum_names);
+            }
+            normalize_named_type_free(&mut signature.ret, &enum_names);
+        }
+        for method in &mut self.methods {
+            for ty in &mut method.sig.params {
+                normalize_named_type_free(ty, &enum_names);
+            }
+            normalize_named_type_free(&mut method.sig.ret, &enum_names);
+        }
+        for definition in &mut self.structs {
+            for field in &mut definition.fields {
+                normalize_named_type_free(&mut field.ty, &enum_names);
+            }
+        }
+        for definition in &mut self.enums {
+            for variant in &mut definition.variants {
+                match &mut variant.kind {
+                    VariantKind::Unit => {}
+                    VariantKind::Tuple(types) => {
+                        for ty in types {
+                            normalize_named_type_free(ty, &enum_names);
+                        }
+                    }
+                    VariantKind::Struct(fields) => {
+                        for field in fields {
+                            normalize_named_type_free(&mut field.ty, &enum_names);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn function_return(&self, name: &str) -> Option<MirType> {
@@ -209,6 +276,33 @@ impl Signatures {
             .iter()
             .find(|item| item.name == enum_name)?
             .variant(variant)
+    }
+
+    fn enum_variant_index(&self, enum_name: &str, variant: &str) -> Option<usize> {
+        self.enums
+            .iter()
+            .find(|item| item.name == enum_name)?
+            .variants
+            .iter()
+            .position(|item| item.name == variant)
+    }
+
+    fn variant_field_ty(&self, enum_name: &str, variant: &str, field: &str) -> Option<MirType> {
+        match &self.enum_variant(enum_name, variant)?.kind {
+            VariantKind::Struct(fields) => fields
+                .iter()
+                .find(|candidate| candidate.name == field)
+                .map(|field| field.ty.clone()),
+            _ => None,
+        }
+    }
+
+    fn variant_index_ty(&self, enum_name: &str, variant: &str, index: usize) -> Option<MirType> {
+        match &self.enum_variant(enum_name, variant)?.kind {
+            VariantKind::Tuple(types) => types.get(index).cloned(),
+            VariantKind::Struct(fields) => fields.get(index).map(|field| field.ty.clone()),
+            VariantKind::Unit => None,
+        }
     }
 
     fn builtin_return(name: &str) -> Option<MirType> {
@@ -296,6 +390,27 @@ fn resolve_type_expr(ty: &TypeExpr, type_params: &[String]) -> MirType {
         ),
         TypeExprKind::Function { .. } => MirType::Unknown,
         TypeExprKind::Unit => MirType::Unit,
+    }
+}
+
+fn normalize_named_type_free(ty: &mut MirType, enums: &[String]) {
+    match ty {
+        MirType::Struct(name) => {
+            if enums.iter().any(|item| item == name) {
+                let name = name.clone();
+                *ty = MirType::Enum(name);
+            }
+        }
+        MirType::Ptr { inner, .. } | MirType::Optional(inner) | MirType::Range(inner) => {
+            normalize_named_type_free(inner, enums);
+        }
+        MirType::Array { element, .. } => normalize_named_type_free(element, enums),
+        MirType::Tuple(items) => {
+            for item in items {
+                normalize_named_type_free(item, enums);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -467,10 +582,9 @@ impl<'a> FunctionLowerer<'a> {
             name: name.to_string(),
             is_public: decl.is_pub,
             body: &decl.body,
-            return_ty: decl
-                .return_type
-                .as_ref()
-                .map_or(MirType::Unit, |ty| resolve_type_expr(ty, &type_params)),
+            return_ty: decl.return_type.as_ref().map_or(MirType::Unit, |ty| {
+                signatures.resolve_type(ty, &type_params)
+            }),
             params: Vec::new(),
             locals: Vec::new(),
             blocks: vec![BasicBlock {
@@ -485,7 +599,7 @@ impl<'a> FunctionLowerer<'a> {
         };
 
         for param in &decl.params {
-            let ty = resolve_type_expr(&param.type_annotation, &type_params);
+            let ty = signatures.resolve_type(&param.type_annotation, &type_params);
             let local = this.new_local(param.name.name.clone(), ty, false);
             this.locals[local].is_param = true;
             this.params.push(local);
@@ -640,7 +754,7 @@ impl<'a> FunctionLowerer<'a> {
             } => {
                 let ty = if let Some(annotation) = type_annotation {
                     let type_params = Vec::new();
-                    resolve_type_expr(annotation, &type_params)
+                    self.signatures.resolve_type(annotation, &type_params)
                 } else {
                     initializer
                         .as_ref()
@@ -662,7 +776,7 @@ impl<'a> FunctionLowerer<'a> {
             } => {
                 let ty = type_annotation.as_ref().map_or_else(
                     || self.type_of_expr(initializer),
-                    |annotation| resolve_type_expr(annotation, &[]),
+                    |annotation| self.signatures.resolve_type(annotation, &[]),
                 );
                 let local = self.new_local(name.name.clone(), ty, false);
                 self.declare(&name.name, local);
@@ -833,8 +947,8 @@ impl<'a> FunctionLowerer<'a> {
             } => {
                 self.lower_if(expr, condition, then_branch, else_branch.as_deref(), dest);
             }
-            ExprKind::Match { .. } => {
-                self.error(expr.span, "`match` lowering is not implemented yet");
+            ExprKind::Match { value, arms, .. } => {
+                self.lower_match(expr, value, arms, dest);
             }
             ExprKind::While { condition, body } => {
                 self.lower_while(expr, condition, body);
@@ -910,15 +1024,15 @@ impl<'a> FunctionLowerer<'a> {
                 target_type,
             } => {
                 let operand = self.lower_operand(value, self.type_of_expr(value));
-                let target = resolve_type_expr(target_type, &[]);
+                let target = self.signatures.resolve_type(target_type, &[]);
                 self.assign(expr.span, dest, Rvalue::Cast { operand, target });
             }
             ExprKind::Sizeof(ty) => {
-                let ty = resolve_type_expr(ty, &[]);
+                let ty = self.signatures.resolve_type(ty, &[]);
                 self.assign(expr.span, dest, Rvalue::SizeOf(ty));
             }
             ExprKind::Alignof(ty) => {
-                let ty = resolve_type_expr(ty, &[]);
+                let ty = self.signatures.resolve_type(ty, &[]);
                 self.assign(expr.span, dest, Rvalue::AlignOf(ty));
             }
         }
@@ -1148,6 +1262,307 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
+    fn lower_match(
+        &mut self,
+        expr: &Expr,
+        scrutinee: &Expr,
+        arms: &[aurora_ast::MatchArm],
+        dest: Place,
+    ) {
+        let scrutinee_place = self.lower_place_or_temp(scrutinee);
+
+        let result_ty = self.type_of_expr(expr);
+        let dest_is_unit = self.type_of_place(&dest).is_unit();
+        let result_place = if result_ty.is_unit() || result_ty == MirType::Never || dest_is_unit {
+            None
+        } else {
+            Some(self.temp("match_result", result_ty))
+        };
+
+        let join_block = self.new_block();
+        let failure_block = self.new_block();
+        if arms.is_empty() {
+            self.goto(failure_block);
+        }
+        let mut test_block = self.current;
+
+        for (index, arm) in arms.iter().enumerate() {
+            self.current = test_block;
+            let bind_block = self.new_block();
+            let body_block = self.new_block();
+            let next_test = if index + 1 < arms.len() {
+                self.new_block()
+            } else {
+                failure_block
+            };
+
+            let test = self.lower_pattern_test(expr.span, &scrutinee_place, &arm.pattern);
+            let irrefutable = test.is_none() && arm.guard.is_none();
+            match test {
+                Some(condition) => {
+                    self.terminate(Terminator::If {
+                        cond: condition,
+                        then_block: bind_block,
+                        else_block: next_test,
+                    });
+                }
+                None => {
+                    self.goto(bind_block);
+                }
+            }
+
+            self.current = bind_block;
+            self.push_scope();
+            self.bind_pattern(expr.span, &scrutinee_place, &arm.pattern);
+
+            if let Some(guard) = &arm.guard {
+                let guard = self.lower_operand(guard, MirType::Bool);
+                self.terminate(Terminator::If {
+                    cond: guard,
+                    then_block: body_block,
+                    else_block: next_test,
+                });
+            } else {
+                self.goto(body_block);
+            }
+
+            self.lower_match_body(arm, body_block, result_place.as_ref(), join_block);
+            self.pop_scope();
+
+            if irrefutable {
+                if next_test != failure_block {
+                    // Later arms cannot match after an irrefutable pattern.
+                    self.current = next_test;
+                    self.terminate(Terminator::Unreachable);
+                }
+                break;
+            }
+
+            test_block = next_test;
+        }
+
+        self.current = failure_block;
+        self.terminate(Terminator::Unreachable);
+
+        self.current = join_block;
+        if let Some(place) = result_place {
+            self.assign_use(expr.span, dest, Operand::Copy(place));
+        }
+    }
+
+    fn lower_match_body(
+        &mut self,
+        arm: &aurora_ast::MatchArm,
+        body_block: BlockId,
+        result_place: Option<&Place>,
+        join_block: BlockId,
+    ) {
+        self.current = body_block;
+        match result_place {
+            Some(place) => self.lower_expr(&arm.body, place.clone()),
+            None => self.lower_expr_discard(&arm.body),
+        }
+        self.goto(join_block);
+    }
+
+    fn lower_pattern_test(
+        &mut self,
+        span: aurora_ast::Span,
+        place: &Place,
+        pattern: &Pattern,
+    ) -> Option<Operand> {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Variable(_) => None,
+            PatternKind::Literal(Literal::String(_)) => {
+                self.error(
+                    pattern.span,
+                    "string literal patterns are not supported by MIR lowering yet",
+                );
+                None
+            }
+            PatternKind::Literal(literal) => Some(self.lower_compare(
+                span,
+                Operand::Copy(place.clone()),
+                Operand::Const(constant_from_literal(literal)),
+            )),
+            PatternKind::Path(path) => {
+                let Some((enum_name, variant)) = self.enum_variant_path(path) else {
+                    self.error(pattern.span, "unsupported match pattern");
+                    return None;
+                };
+                self.lower_tag_test(span, place, &enum_name, &variant)
+            }
+            PatternKind::EnumTuple { path, patterns } => {
+                let Some((enum_name, variant)) = self.enum_variant_path(path) else {
+                    self.error(pattern.span, "unsupported enum pattern");
+                    return None;
+                };
+                let mut test = self.lower_tag_test(span, place, &enum_name, &variant);
+                for (index, subpattern) in patterns.iter().enumerate() {
+                    let sub_place = place
+                        .clone()
+                        .downcast(variant.clone())
+                        .index(Operand::Const(Constant::Int(
+                            i64::try_from(index).unwrap_or(0),
+                        )));
+                    if let Some(sub_test) = self.lower_pattern_test(span, &sub_place, subpattern) {
+                        test = Some(match test {
+                            Some(current) => {
+                                self.lower_bool_binary(span, BinOp::BitAnd, current, sub_test)
+                            }
+                            None => sub_test,
+                        });
+                    }
+                }
+                test
+            }
+            PatternKind::EnumStruct { path, fields } => {
+                let Some((enum_name, variant)) = self.enum_variant_path(path) else {
+                    self.error(pattern.span, "unsupported enum pattern");
+                    return None;
+                };
+                let mut test = self.lower_tag_test(span, place, &enum_name, &variant);
+                for (name, subpattern) in fields {
+                    let sub_place = place
+                        .clone()
+                        .downcast(variant.clone())
+                        .field(name.name.clone());
+                    if let Some(sub_test) = self.lower_pattern_test(span, &sub_place, subpattern) {
+                        test = Some(match test {
+                            Some(current) => {
+                                self.lower_bool_binary(span, BinOp::BitAnd, current, sub_test)
+                            }
+                            None => sub_test,
+                        });
+                    }
+                }
+                test
+            }
+            PatternKind::Tuple(patterns) => {
+                let mut test: Option<Operand> = None;
+                for (index, subpattern) in patterns.iter().enumerate() {
+                    let sub_place = place.clone().index(Operand::Const(Constant::Int(
+                        i64::try_from(index).unwrap_or(0),
+                    )));
+                    if let Some(sub_test) = self.lower_pattern_test(span, &sub_place, subpattern) {
+                        test = Some(match test {
+                            Some(current) => {
+                                self.lower_bool_binary(span, BinOp::BitAnd, current, sub_test)
+                            }
+                            None => sub_test,
+                        });
+                    }
+                }
+                test
+            }
+            PatternKind::Or(patterns) => {
+                let mut combined: Option<Operand> = None;
+                for subpattern in patterns {
+                    let test = self.lower_pattern_test(span, place, subpattern)?;
+                    combined = Some(match combined {
+                        Some(current) => self.lower_bool_binary(span, BinOp::BitOr, current, test),
+                        None => test,
+                    });
+                }
+                combined
+            }
+        }
+    }
+
+    fn lower_tag_test(
+        &mut self,
+        span: aurora_ast::Span,
+        place: &Place,
+        enum_name: &str,
+        variant: &str,
+    ) -> Option<Operand> {
+        let index = self.signatures.enum_variant_index(enum_name, variant)?;
+        let tag_place = self.temp("tag", MirType::i64());
+        self.assign(span, tag_place.clone(), Rvalue::Discriminant(place.clone()));
+        Some(self.lower_compare(
+            span,
+            Operand::Copy(tag_place),
+            Operand::Const(Constant::Int(i64::try_from(index).unwrap_or(0))),
+        ))
+    }
+
+    fn lower_compare(&mut self, span: aurora_ast::Span, left: Operand, right: Operand) -> Operand {
+        let place = self.temp("cmp", MirType::Bool);
+        self.assign(
+            span,
+            place.clone(),
+            Rvalue::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            },
+        );
+        Operand::Copy(place)
+    }
+
+    fn lower_bool_binary(
+        &mut self,
+        span: aurora_ast::Span,
+        op: BinOp,
+        left: Operand,
+        right: Operand,
+    ) -> Operand {
+        let place = self.temp("bool_op", MirType::Bool);
+        self.assign(span, place.clone(), Rvalue::Binary { op, left, right });
+        Operand::Copy(place)
+    }
+
+    fn bind_pattern(&mut self, span: aurora_ast::Span, place: &Place, pattern: &Pattern) {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Literal(_) | PatternKind::Path(_) => {}
+            PatternKind::Variable(name) => {
+                let ty = self.type_of_place(place);
+                let local = self.new_local(name.name.clone(), ty, true);
+                self.declare(&name.name, local);
+                self.assign_use(span, Place::local(local), Operand::Copy(place.clone()));
+            }
+            PatternKind::EnumTuple { path, patterns } => {
+                let Some((_, variant)) = self.enum_variant_path(path) else {
+                    return;
+                };
+                for (index, subpattern) in patterns.iter().enumerate() {
+                    let sub_place = place
+                        .clone()
+                        .downcast(variant.clone())
+                        .index(Operand::Const(Constant::Int(
+                            i64::try_from(index).unwrap_or(0),
+                        )));
+                    self.bind_pattern(span, &sub_place, subpattern);
+                }
+            }
+            PatternKind::EnumStruct { path, fields } => {
+                let Some((_, variant)) = self.enum_variant_path(path) else {
+                    return;
+                };
+                for (name, subpattern) in fields {
+                    let sub_place = place
+                        .clone()
+                        .downcast(variant.clone())
+                        .field(name.name.clone());
+                    self.bind_pattern(span, &sub_place, subpattern);
+                }
+            }
+            PatternKind::Tuple(patterns) => {
+                for (index, subpattern) in patterns.iter().enumerate() {
+                    let sub_place = place.clone().index(Operand::Const(Constant::Int(
+                        i64::try_from(index).unwrap_or(0),
+                    )));
+                    self.bind_pattern(span, &sub_place, subpattern);
+                }
+            }
+            PatternKind::Or(patterns) => {
+                if let Some(first) = patterns.first() {
+                    self.bind_pattern(span, place, first);
+                }
+            }
+        }
+    }
+
     fn lower_while(&mut self, _expr: &Expr, condition: &Expr, body: &Block) {
         let condition_block = self.new_block();
         let body_block = self.new_block();
@@ -1345,21 +1760,52 @@ impl<'a> FunctionLowerer<'a> {
                     .signatures
                     .enum_variant(&enum_name, &variant)
                     .map_or(VariantShape::Tuple, |variant| variant.kind.shape());
-                let params = self
+                let declared = self
                     .signatures
                     .enum_variant(&enum_name, &variant)
-                    .map_or_else(Vec::new, |variant| match &variant.kind {
-                        VariantKind::Tuple(types) => types.clone(),
-                        VariantKind::Struct(fields) => {
-                            fields.iter().map(|field| field.ty.clone()).collect()
+                    .map(|variant| variant.kind.clone());
+                let fields = match &declared {
+                    Some(VariantKind::Struct(declared))
+                        if args.iter().all(|arg| arg.name.is_some()) =>
+                    {
+                        let mut fields = Vec::with_capacity(declared.len());
+                        for expected in declared {
+                            match args.iter().find(|arg| {
+                                arg.name
+                                    .as_ref()
+                                    .is_some_and(|name| name.name == expected.name)
+                            }) {
+                                Some(arg) => {
+                                    fields
+                                        .push(self.lower_operand(&arg.value, expected.ty.clone()));
+                                }
+                                None => self.error(
+                                    expr.span,
+                                    format!(
+                                        "missing field `{}` in enum variant construction",
+                                        expected.name
+                                    ),
+                                ),
+                            }
                         }
-                        VariantKind::Unit => Vec::new(),
-                    });
-                let mut fields = Vec::with_capacity(args.len());
-                for (index, arg) in args.iter().enumerate() {
-                    let expected = params.get(index).cloned().unwrap_or(MirType::Unknown);
-                    fields.push(self.lower_operand(&arg.value, expected));
-                }
+                        fields
+                    }
+                    _ => {
+                        let params = match &declared {
+                            Some(VariantKind::Tuple(types)) => types.clone(),
+                            Some(VariantKind::Struct(fields)) => {
+                                fields.iter().map(|field| field.ty.clone()).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        let mut fields = Vec::with_capacity(args.len());
+                        for (index, arg) in args.iter().enumerate() {
+                            let expected = params.get(index).cloned().unwrap_or(MirType::Unknown);
+                            fields.push(self.lower_operand(&arg.value, expected));
+                        }
+                        fields
+                    }
+                };
                 self.assign(
                     expr.span,
                     dest,
@@ -1614,19 +2060,47 @@ impl<'a> FunctionLowerer<'a> {
             .locals
             .get(place.local)
             .map_or(MirType::Unknown, |decl| decl.ty.clone());
+        let mut variant: Option<(String, String)> = None;
         for projection in &place.projections {
             ty = match projection {
+                Projection::Downcast(name) => {
+                    if let MirType::Enum(enum_name) = &ty {
+                        variant = Some((enum_name.clone(), name.clone()));
+                        MirType::Enum(enum_name.clone())
+                    } else {
+                        MirType::Unknown
+                    }
+                }
                 Projection::Field(name) => match &ty {
                     MirType::Struct(struct_name) => self
                         .signatures
                         .field_ty(struct_name, name)
                         .unwrap_or(MirType::Unknown),
+                    MirType::Enum(_) => match &variant {
+                        Some((enum_name, variant_name)) => self
+                            .signatures
+                            .variant_field_ty(enum_name, variant_name, name)
+                            .unwrap_or(MirType::Unknown),
+                        None => MirType::Unknown,
+                    },
                     _ => MirType::Unknown,
                 },
-                Projection::Index(_) => match &ty {
+                Projection::Index(index) => match &ty {
                     MirType::Array { element, .. } => (**element).clone(),
                     MirType::Ptr { inner, .. } => (**inner).clone(),
                     MirType::String => MirType::Char,
+                    MirType::Enum(_) => match (&variant, index) {
+                        (Some((enum_name, variant_name)), Operand::Const(Constant::Int(i))) => {
+                            usize::try_from(*i)
+                                .ok()
+                                .and_then(|index| {
+                                    self.signatures
+                                        .variant_index_ty(enum_name, variant_name, index)
+                                })
+                                .unwrap_or(MirType::Unknown)
+                        }
+                        _ => MirType::Unknown,
+                    },
                     _ => MirType::Unknown,
                 },
                 Projection::Deref => match &ty {
@@ -1744,7 +2218,7 @@ impl<'a> FunctionLowerer<'a> {
                     .or_else(|| end.as_deref().map(|expr| self.type_of_expr(expr)))
                     .unwrap_or_else(MirType::i64),
             )),
-            ExprKind::Cast { target_type, .. } => resolve_type_expr(target_type, &[]),
+            ExprKind::Cast { target_type, .. } => self.signatures.resolve_type(target_type, &[]),
             ExprKind::Sizeof(_) | ExprKind::Alignof(_) => MirType::Int {
                 signed: false,
                 bits: 64,

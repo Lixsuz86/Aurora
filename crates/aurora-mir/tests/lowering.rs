@@ -193,21 +193,91 @@ def main() {
 }
 
 #[test]
-fn reports_unsupported_match() {
-    let program = parse(
-        r"
-def main() {
-    let value = match 1 {
-        _ => 2
-    }
-    println(value)
+fn lowers_enum_match_expressions() {
+    let module = lower_ok(
+        r#"
+enum Shape {
+    Empty
+    Circle(f64)
+    Rect(width: i64, height: i64)
 }
-",
+
+def describe(shape: Shape) -> string {
+    match shape {
+        Shape.Empty => "empty"
+        Shape.Circle(radius) => "circle"
+        Shape.Rect { width: 1, height: 1 } => "unit rect"
+        Shape.Rect(_, _) => "rect"
+    }
+}
+
+def main() {
+    let shape = Shape.Circle(2.0)
+    println(describe(shape))
+}
+"#,
     );
 
-    let errors = lower_program(&program).expect_err("match is not lowered yet");
+    let describe = module
+        .function("describe")
+        .expect("describe should be lowered");
     assert!(
-        errors.iter().any(|error| error.message.contains("match")),
+        describe
+            .blocks
+            .iter()
+            .any(|block| block.statements.iter().any(|statement| matches!(
+                statement,
+                Statement::Assign {
+                    value: Rvalue::Discriminant(_),
+                    ..
+                }
+            ))),
+        "match should read the enum discriminant"
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("discriminant(_0)"), "{text}");
+    assert!(text.contains("as Circle[0]"), "{text}");
+    assert!(text.contains("as Rect.width"), "{text}");
+    assert!(text.contains("if _"), "{text}");
+}
+
+#[test]
+fn lowers_literal_match_and_rejects_string_patterns() {
+    let module = lower_ok(
+        r#"
+def label(n: i64) -> string {
+    match n {
+        0 => "zero"
+        _ => "other"
+    }
+}
+
+def main() {
+    println(label(0))
+}
+"#,
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("\"zero\""), "{text}");
+    assert!(text.contains("== 0"), "{text}");
+
+    let program = parse(
+        r#"
+def main() {
+    match "aurora" {
+        "aurora" => 1
+        _ => 2
+    }
+}
+"#,
+    );
+    let errors = lower_program(&program).expect_err("string patterns are not supported");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("string literal patterns")),
         "{errors:?}"
     );
 }

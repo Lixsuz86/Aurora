@@ -373,6 +373,7 @@ impl FunctionGen<'_> {
                 let value = self.coerce(value, &from, target)?;
                 Ok((value, target.clone()))
             }
+            Rvalue::Discriminant(place) => self.emit_discriminant(place),
             Rvalue::SizeOf(ty) => Ok((mir_type_size(self.module, ty)?.to_string(), MirType::i64())),
             Rvalue::AlignOf(ty) => {
                 Ok((mir_type_align(self.module, ty)?.to_string(), MirType::i64()))
@@ -431,6 +432,14 @@ impl FunctionGen<'_> {
                 }
                 self.insert_fields(&aggregate_ty, dest_ty, fields)
             }
+            (
+                AggregateKind::EnumVariant {
+                    enum_name, variant, ..
+                },
+                MirType::Enum(name),
+            ) if enum_name == name => {
+                self.emit_enum_variant(enum_name, variant, fields, &aggregate_ty)
+            }
             (AggregateKind::EnumVariant { .. } | AggregateKind::Range, _) => {
                 Err(CodegenError::Unsupported(format!(
                     "constructing {} is not supported by the MIR native backend yet",
@@ -464,6 +473,125 @@ impl FunctionGen<'_> {
             value = temp;
         }
         Ok((value, dest_ty.clone()))
+    }
+
+    fn emit_enum_variant(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        fields: &[Operand],
+        aggregate_ty: &str,
+    ) -> Result<(String, MirType), CodegenError> {
+        let definition = self.module.enum_def(enum_name).ok_or_else(|| {
+            CodegenError::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+        })?;
+        let index = enum_variant_index(definition, variant).ok_or_else(|| {
+            CodegenError::Unsupported(format!("enum `{enum_name}` has no variant `{variant}`"))
+        })?;
+        let payload_types = enum_payload_types(definition, variant).ok_or_else(|| {
+            CodegenError::Unsupported(format!("enum `{enum_name}` has no variant `{variant}`"))
+        })?;
+        if fields.len() != payload_types.len() {
+            return Err(CodegenError::Unsupported(format!(
+                "variant `{enum_name}.{variant}` expects {} fields but got {}",
+                payload_types.len(),
+                fields.len()
+            )));
+        }
+
+        let words = enum_payload_words(definition);
+        let payload_ty = format!("[{words} x i64]");
+        let mut payload = "poison".to_string();
+        for (field_index, (field, field_ty)) in fields.iter().zip(payload_types).enumerate() {
+            if !is_word_representable(&field_ty) {
+                return Err(CodegenError::Unsupported(format!(
+                    "enum payload field of type `{field_ty}` is not supported by the MIR native backend yet"
+                )));
+            }
+            let (value, value_ty) = self.emit_operand(field)?;
+            let value = self.coerce(value, &value_ty, &field_ty)?;
+            let word = self.word_value(value, &field_ty)?;
+            let temp = self.temp();
+            let _ = writeln!(
+                self.body,
+                "  {temp} = insertvalue {payload_ty} {payload}, i64 {word}, {field_index}"
+            );
+            payload = temp;
+        }
+
+        let tagged = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {tagged} = insertvalue {aggregate_ty} poison, i32 {index}, 0"
+        );
+        let result = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {result} = insertvalue {aggregate_ty} {tagged}, {payload_ty} {payload}, 1"
+        );
+        Ok((result, MirType::Enum(enum_name.to_string())))
+    }
+
+    fn emit_discriminant(&mut self, place: &Place) -> Result<(String, MirType), CodegenError> {
+        let (pointer, ty) = self.place_pointer(place)?;
+        let MirType::Enum(_) = ty else {
+            return Err(CodegenError::Unsupported(format!(
+                "cannot read the discriminant of MIR type `{ty}`"
+            )));
+        };
+        let enum_ty = llvm_value_type(self.module, &ty)?;
+        let value = self.temp();
+        let _ = writeln!(self.body, "  {value} = load {enum_ty}, ptr {pointer}");
+        let tag = self.temp();
+        let _ = writeln!(self.body, "  {tag} = extractvalue {enum_ty} {value}, 0");
+        let result = self.temp();
+        let _ = writeln!(self.body, "  {result} = sext i32 {tag} to i64");
+        Ok((result, MirType::i64()))
+    }
+
+    fn word_value(&mut self, value: String, ty: &MirType) -> Result<String, CodegenError> {
+        match ty {
+            MirType::Bool => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = zext i1 {value} to i64");
+                Ok(temp)
+            }
+            MirType::Int { bits, signed } if *bits <= 64 => {
+                if *bits == 64 {
+                    Ok(value)
+                } else {
+                    let temp = self.temp();
+                    let instruction = if *signed { "sext" } else { "zext" };
+                    let _ = writeln!(self.body, "  {temp} = {instruction} i{bits} {value} to i64");
+                    Ok(temp)
+                }
+            }
+            MirType::Char => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = zext i32 {value} to i64");
+                Ok(temp)
+            }
+            MirType::Float { bits: 32 } => {
+                let bits_value = self.temp();
+                let _ = writeln!(self.body, "  {bits_value} = bitcast float {value} to i32");
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = zext i32 {bits_value} to i64");
+                Ok(temp)
+            }
+            MirType::Float { bits: 64 } => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = bitcast double {value} to i64");
+                Ok(temp)
+            }
+            MirType::String | MirType::Ptr { .. } => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = ptrtoint ptr {value} to i64");
+                Ok(temp)
+            }
+            other => Err(CodegenError::Unsupported(format!(
+                "values of type `{other}` cannot be stored in an enum payload yet"
+            ))),
+        }
     }
 
     fn emit_operand(&mut self, operand: &Operand) -> Result<(String, MirType), CodegenError> {
@@ -1193,15 +1321,37 @@ impl FunctionGen<'_> {
 
     fn place_type(&self, place: &Place) -> MirType {
         let mut ty = self.function.local_ty(place.local);
+        let mut variant: Option<(String, String)> = None;
         for projection in &place.projections {
             ty = match projection {
+                Projection::Downcast(name) => {
+                    if let MirType::Enum(enum_name) = &ty {
+                        variant = Some((enum_name.clone(), name.clone()));
+                        MirType::Enum(enum_name.clone())
+                    } else {
+                        MirType::Unknown
+                    }
+                }
                 Projection::Deref => match ty {
                     MirType::Ptr { inner, .. } => *inner,
                     _ => MirType::Unknown,
                 },
-                Projection::Index(_) => match ty {
-                    MirType::Array { element, .. } => *element,
-                    MirType::Ptr { inner, .. } => *inner,
+                Projection::Index(index) => match &ty {
+                    MirType::Array { element, .. } => (**element).clone(),
+                    MirType::Ptr { inner, .. } => (**inner).clone(),
+                    MirType::Enum(_) => match (&variant, index) {
+                        (Some((enum_name, variant_name)), Operand::Const(Constant::Int(i))) => {
+                            usize::try_from(*i)
+                                .ok()
+                                .and_then(|index| {
+                                    self.module.enum_def(enum_name).and_then(|definition| {
+                                        enum_payload_index_type(definition, variant_name, index)
+                                    })
+                                })
+                                .unwrap_or(MirType::Unknown)
+                        }
+                        _ => MirType::Unknown,
+                    },
                     _ => MirType::Unknown,
                 },
                 Projection::Field(name) => match &ty {
@@ -1216,6 +1366,16 @@ impl FunctionGen<'_> {
                                 .map(|field| field.ty.clone())
                         })
                         .unwrap_or(MirType::Unknown),
+                    MirType::Enum(_) => match &variant {
+                        Some((enum_name, variant_name)) => self
+                            .module
+                            .enum_def(enum_name)
+                            .and_then(|definition| {
+                                enum_payload_field_type(definition, variant_name, name)
+                            })
+                            .unwrap_or(MirType::Unknown),
+                        None => MirType::Unknown,
+                    },
                     _ => MirType::Unknown,
                 },
             };
@@ -1235,9 +1395,33 @@ impl FunctionGen<'_> {
                     place.local, self.function.name
                 ))
             })?;
+        let mut variant: Option<(String, String)> = None;
 
         for projection in &place.projections {
             match projection {
+                Projection::Downcast(name) => {
+                    let MirType::Enum(enum_name) = &ty else {
+                        return Err(CodegenError::Unsupported(format!(
+                            "cannot downcast MIR type `{ty}` to variant `{name}`"
+                        )));
+                    };
+                    let definition = self.module.enum_def(enum_name).ok_or_else(|| {
+                        CodegenError::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                    })?;
+                    if definition.variant(name).is_none() {
+                        return Err(CodegenError::Unsupported(format!(
+                            "enum `{enum_name}` has no variant `{name}`"
+                        )));
+                    }
+                    let llvm_ty = llvm_value_type(self.module, &ty)?;
+                    let temp = self.temp();
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = getelementptr {llvm_ty}, ptr {pointer}, i32 0, i32 1"
+                    );
+                    pointer = temp;
+                    variant = Some((enum_name.clone(), name.clone()));
+                }
                 Projection::Deref => {
                     let MirType::Ptr { inner, .. } = ty else {
                         return Err(CodegenError::Unsupported(format!(
@@ -1250,6 +1434,40 @@ impl FunctionGen<'_> {
                     ty = *inner;
                 }
                 Projection::Field(name) => {
+                    if let Some((enum_name, variant_name)) = &variant {
+                        let definition = self.module.enum_def(enum_name).ok_or_else(|| {
+                            CodegenError::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                        })?;
+                        let fields = match &definition
+                            .variant(variant_name)
+                            .ok_or_else(|| {
+                                CodegenError::Unsupported(format!(
+                                    "enum `{enum_name}` has no variant `{variant_name}`"
+                                ))
+                            })?
+                            .kind
+                        {
+                            aurora_mir::VariantKind::Struct(fields) => fields.clone(),
+                            _ => {
+                                return Err(CodegenError::Unsupported(format!(
+                                    "variant `{enum_name}.{variant_name}` has no fields"
+                                )));
+                            }
+                        };
+                        let index = fields
+                            .iter()
+                            .position(|field| &field.name == name)
+                            .ok_or_else(|| {
+                                CodegenError::Unsupported(format!(
+                                    "variant `{enum_name}.{variant_name}` has no field `{name}`"
+                                ))
+                            })?;
+                        self.project_payload_word(&mut pointer, index, &fields[index].ty)?;
+                        ty = fields[index].ty.clone();
+                        variant = None;
+                        continue;
+                    }
+
                     let struct_name = match &ty {
                         MirType::Struct(name) => name.clone(),
                         other => {
@@ -1284,43 +1502,94 @@ impl FunctionGen<'_> {
                     pointer = temp;
                     ty = field_ty;
                 }
-                Projection::Index(operand) => match ty.clone() {
-                    MirType::Array { element, .. } => {
-                        let (value, value_ty) = self.emit_operand(operand)?;
-                        let value = self.coerce(value, &value_ty, &MirType::i64())?;
-                        let llvm_ty = llvm_value_type(self.module, &ty)?;
-                        let temp = self.temp();
-                        let _ = writeln!(
-                            self.body,
-                            "  {temp} = getelementptr {llvm_ty}, ptr {pointer}, i64 0, i64 {value}"
-                        );
-                        pointer = temp;
-                        ty = *element;
+                Projection::Index(operand) => {
+                    if let Some((enum_name, variant_name)) = &variant {
+                        let index = match operand {
+                            Operand::Const(Constant::Int(index)) => usize::try_from(*index)
+                                .map_err(|_| {
+                                    CodegenError::Unsupported(
+                                        "negative enum payload index".to_string(),
+                                    )
+                                })?,
+                            _ => {
+                                return Err(CodegenError::Unsupported(
+                                    "dynamic enum payload indexes are not supported".to_string(),
+                                ));
+                            }
+                        };
+                        let definition = self.module.enum_def(enum_name).ok_or_else(|| {
+                            CodegenError::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                        })?;
+                        let element_ty = enum_payload_index_type(definition, variant_name, index)
+                            .ok_or_else(|| {
+                            CodegenError::Unsupported(format!(
+                                "variant `{enum_name}.{variant_name}` has no field {index}"
+                            ))
+                        })?;
+                        self.project_payload_word(&mut pointer, index, &element_ty)?;
+                        ty = element_ty;
+                        variant = None;
+                        continue;
                     }
-                    MirType::Ptr { inner, .. } => {
-                        let base = self.temp();
-                        let _ = writeln!(self.body, "  {base} = load ptr, ptr {pointer}");
-                        let (value, value_ty) = self.emit_operand(operand)?;
-                        let value = self.coerce(value, &value_ty, &MirType::i64())?;
-                        let llvm_inner = llvm_value_type(self.module, &inner)?;
-                        let temp = self.temp();
-                        let _ = writeln!(
-                            self.body,
-                            "  {temp} = getelementptr {llvm_inner}, ptr {base}, i64 {value}"
-                        );
-                        pointer = temp;
-                        ty = *inner;
+
+                    match ty.clone() {
+                        MirType::Array { element, .. } => {
+                            let (value, value_ty) = self.emit_operand(operand)?;
+                            let value = self.coerce(value, &value_ty, &MirType::i64())?;
+                            let llvm_ty = llvm_value_type(self.module, &ty)?;
+                            let temp = self.temp();
+                            let _ = writeln!(
+                                self.body,
+                                "  {temp} = getelementptr {llvm_ty}, ptr {pointer}, i64 0, i64 {value}"
+                            );
+                            pointer = temp;
+                            ty = *element;
+                        }
+                        MirType::Ptr { inner, .. } => {
+                            let base = self.temp();
+                            let _ = writeln!(self.body, "  {base} = load ptr, ptr {pointer}");
+                            let (value, value_ty) = self.emit_operand(operand)?;
+                            let value = self.coerce(value, &value_ty, &MirType::i64())?;
+                            let llvm_inner = llvm_value_type(self.module, &inner)?;
+                            let temp = self.temp();
+                            let _ = writeln!(
+                                self.body,
+                                "  {temp} = getelementptr {llvm_inner}, ptr {base}, i64 {value}"
+                            );
+                            pointer = temp;
+                            ty = *inner;
+                        }
+                        other => {
+                            return Err(CodegenError::Unsupported(format!(
+                                "cannot index MIR type `{other}`"
+                            )));
+                        }
                     }
-                    other => {
-                        return Err(CodegenError::Unsupported(format!(
-                            "cannot index MIR type `{other}`"
-                        )));
-                    }
-                },
+                }
             }
         }
 
         Ok((pointer, ty))
+    }
+
+    fn project_payload_word(
+        &mut self,
+        pointer: &mut String,
+        index: usize,
+        ty: &MirType,
+    ) -> Result<(), CodegenError> {
+        if !is_word_representable(ty) {
+            return Err(CodegenError::Unsupported(format!(
+                "enum payload field of type `{ty}` is not supported by the MIR native backend yet"
+            )));
+        }
+        let temp = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {temp} = getelementptr [0 x i64], ptr {pointer}, i64 0, i64 {index}"
+        );
+        *pointer = temp;
+        Ok(())
     }
 
     fn temp(&mut self) -> String {
@@ -1384,6 +1653,13 @@ fn llvm_value_type_inner(
             visiting.pop();
             Ok(format!("{{ {} }}", fields.join(", ")))
         }
+        MirType::Enum(name) => {
+            let definition = module.enum_def(name).ok_or_else(|| {
+                CodegenError::Unsupported(format!("unknown enum `{name}` in MIR"))
+            })?;
+            let words = enum_payload_words(definition);
+            Ok(format!("{{ i32, [{words} x i64] }}"))
+        }
         MirType::Unknown => Err(CodegenError::Unsupported(
             "cannot emit LLVM for an unresolved MIR type".to_string(),
         )),
@@ -1423,6 +1699,12 @@ fn mir_type_size(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
             }
             Ok(aggregate_size(fields))
         }
+        MirType::Enum(name) => {
+            let definition = module.enum_def(name).ok_or_else(|| {
+                CodegenError::Unsupported(format!("unknown enum `{name}` in MIR"))
+            })?;
+            Ok(8 + 8 * u64::try_from(enum_payload_words(definition)).unwrap_or(0))
+        }
         other => Err(CodegenError::Unsupported(format!(
             "`sizeof` is not supported for MIR type `{other}` yet"
         ))),
@@ -1434,7 +1716,7 @@ fn mir_type_align(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
         MirType::Bool => Ok(1),
         MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
         MirType::Char => Ok(4),
-        MirType::String | MirType::Ptr { .. } => Ok(8),
+        MirType::String | MirType::Ptr { .. } | MirType::Enum(_) => Ok(8),
         MirType::Array { element, .. } => mir_type_align(module, element),
         MirType::Tuple(items) => items.iter().try_fold(1u64, |align, item| {
             Ok::<u64, CodegenError>(align.max(mir_type_align(module, item)?))
@@ -1489,6 +1771,72 @@ fn aggregate_element_type(
         other => Err(CodegenError::Unsupported(format!(
             "MIR type `{other}` has no element at index {index}"
         ))),
+    }
+}
+
+fn is_word_representable(ty: &MirType) -> bool {
+    match ty {
+        MirType::Bool | MirType::Char | MirType::String | MirType::Ptr { .. } => true,
+        MirType::Int { bits, .. } => *bits <= 64,
+        MirType::Float { bits } => *bits == 32 || *bits == 64,
+        _ => false,
+    }
+}
+
+fn enum_payload_words(definition: &aurora_mir::EnumDef) -> usize {
+    definition
+        .variants
+        .iter()
+        .map(|variant| match &variant.kind {
+            aurora_mir::VariantKind::Unit => 0,
+            aurora_mir::VariantKind::Tuple(types) => types.len(),
+            aurora_mir::VariantKind::Struct(fields) => fields.len(),
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn enum_variant_index(definition: &aurora_mir::EnumDef, variant: &str) -> Option<usize> {
+    definition
+        .variants
+        .iter()
+        .position(|candidate| candidate.name == variant)
+}
+
+fn enum_payload_types(definition: &aurora_mir::EnumDef, variant: &str) -> Option<Vec<MirType>> {
+    let definition = definition.variant(variant)?;
+    Some(match &definition.kind {
+        aurora_mir::VariantKind::Unit => Vec::new(),
+        aurora_mir::VariantKind::Tuple(types) => types.clone(),
+        aurora_mir::VariantKind::Struct(fields) => {
+            fields.iter().map(|field| field.ty.clone()).collect()
+        }
+    })
+}
+
+fn enum_payload_field_type(
+    definition: &aurora_mir::EnumDef,
+    variant: &str,
+    name: &str,
+) -> Option<MirType> {
+    match &definition.variant(variant)?.kind {
+        aurora_mir::VariantKind::Struct(fields) => fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.ty.clone()),
+        _ => None,
+    }
+}
+
+fn enum_payload_index_type(
+    definition: &aurora_mir::EnumDef,
+    variant: &str,
+    index: usize,
+) -> Option<MirType> {
+    match &definition.variant(variant)?.kind {
+        aurora_mir::VariantKind::Tuple(types) => types.get(index).cloned(),
+        aurora_mir::VariantKind::Struct(fields) => fields.get(index).map(|field| field.ty.clone()),
+        aurora_mir::VariantKind::Unit => None,
     }
 }
 
@@ -1549,7 +1897,7 @@ fn collect_rvalue(value: &Rvalue, out: &mut Vec<String>) {
                 collect_operand(arg, out);
             }
         }
-        Rvalue::AddressOf { place, .. } => collect_place(place, out),
+        Rvalue::AddressOf { place, .. } | Rvalue::Discriminant(place) => collect_place(place, out),
         Rvalue::Aggregate { fields, .. } => {
             for field in fields {
                 collect_operand(field, out);

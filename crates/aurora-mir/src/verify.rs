@@ -219,8 +219,24 @@ fn check_place(
     }
 
     let mut ty = function.local_ty(place.local);
+    let mut variant: Option<(String, String)> = None;
     for projection in &place.projections {
         ty = match projection {
+            Projection::Downcast(name) => {
+                if let MirType::Enum(enum_name) = &ty {
+                    variant = Some((enum_name.clone(), name.clone()));
+                    MirType::Enum(enum_name.clone())
+                } else if ty == MirType::Unknown {
+                    MirType::Unknown
+                } else {
+                    errors.push(MirError {
+                        function: Some(function.name.clone()),
+                        block: Some(block),
+                        message: format!("cannot downcast `{ty}` to variant `{name}`"),
+                    });
+                    MirType::Unknown
+                }
+            }
             Projection::Field(name) => match &ty {
                 MirType::Struct(struct_name) => {
                     if let Some(definition) = module.struct_def(struct_name) {
@@ -237,6 +253,39 @@ fn check_place(
                             MirType::Unknown
                         }
                     } else {
+                        MirType::Unknown
+                    }
+                }
+                MirType::Enum(_) => {
+                    if let Some((enum_name, variant_name)) = &variant {
+                        module
+                            .enum_def(enum_name)
+                            .and_then(|definition| definition.variant(variant_name))
+                            .and_then(|definition| match &definition.kind {
+                                crate::mir::VariantKind::Struct(fields) => {
+                                    fields.iter().find(|field| &field.name == name)
+                                }
+                                _ => None,
+                            })
+                            .map_or_else(
+                                || {
+                                    errors.push(MirError {
+                                        function: Some(function.name.clone()),
+                                        block: Some(block),
+                                        message: format!(
+                                            "variant `{enum_name}.{variant_name}` has no field `{name}`"
+                                        ),
+                                    });
+                                    MirType::Unknown
+                                },
+                                |field| field.ty.clone(),
+                            )
+                    } else {
+                        errors.push(MirError {
+                            function: Some(function.name.clone()),
+                            block: Some(block),
+                            message: format!("field `{name}` requires an enum downcast"),
+                        });
                         MirType::Unknown
                     }
                 }
@@ -268,6 +317,26 @@ fn check_place(
                     MirType::Array { element, .. } => (**element).clone(),
                     MirType::Ptr { inner, .. } => (**inner).clone(),
                     MirType::String => MirType::Char,
+                    MirType::Enum(_) => match (&variant, index) {
+                        (
+                            Some((enum_name, variant_name)),
+                            Operand::Const(crate::mir::Constant::Int(i)),
+                        ) => module
+                            .enum_def(enum_name)
+                            .and_then(|definition| definition.variant(variant_name))
+                            .and_then(|definition| match &definition.kind {
+                                crate::mir::VariantKind::Tuple(types) => {
+                                    usize::try_from(*i).ok().and_then(|i| types.get(i)).cloned()
+                                }
+                                crate::mir::VariantKind::Struct(fields) => usize::try_from(*i)
+                                    .ok()
+                                    .and_then(|i| fields.get(i))
+                                    .map(|field| field.ty.clone()),
+                                crate::mir::VariantKind::Unit => None,
+                            })
+                            .unwrap_or(MirType::Unknown),
+                        _ => MirType::Unknown,
+                    },
                     MirType::Unknown => MirType::Unknown,
                     other => {
                         errors.push(MirError {
@@ -429,6 +498,18 @@ fn check_rvalue(
                     field_types.first().cloned().unwrap_or_else(MirType::i64),
                 )),
             }
+        }
+        Rvalue::Discriminant(place) => {
+            let place_ty = check_place(function, module, place, block, errors);
+            match place_ty {
+                MirType::Enum(_) | MirType::Unknown => {}
+                other => errors.push(MirError {
+                    function: Some(function.name.clone()),
+                    block: Some(block),
+                    message: format!("cannot read the discriminant of `{other}`"),
+                }),
+            }
+            MirType::i64()
         }
         Rvalue::SizeOf(_) | Rvalue::AlignOf(_) => MirType::Int {
             signed: false,

@@ -220,6 +220,13 @@ impl Place {
         self.projections.push(Projection::Deref);
         self
     }
+
+    /// Appends a downcast to an enum variant.
+    #[must_use]
+    pub fn downcast(mut self, variant: impl Into<String>) -> Self {
+        self.projections.push(Projection::Downcast(variant.into()));
+        self
+    }
 }
 
 /// A projection applied to a place.
@@ -231,6 +238,8 @@ pub enum Projection {
     Index(Operand),
     /// Dereference a raw pointer.
     Deref,
+    /// Select the payload of an enum variant (`value as Variant`).
+    Downcast(String),
 }
 
 /// A value used as an input to an operation.
@@ -313,6 +322,8 @@ pub enum Rvalue {
         kind: AggregateKind,
         fields: Vec<Operand>,
     },
+    /// Reads the discriminant (variant index) of an enum place as `i64`.
+    Discriminant(Place),
     SizeOf(MirType),
     AlignOf(MirType),
 }
@@ -481,6 +492,7 @@ impl fmt::Display for Place {
                 Projection::Field(name) => write!(f, ".{name}")?,
                 Projection::Index(index) => write!(f, "[{index}]")?,
                 Projection::Deref => write!(f, ".*")?,
+                Projection::Downcast(variant) => write!(f, " as {variant}")?,
             }
         }
         Ok(())

@@ -158,7 +158,8 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   `break`/`continue`.
 - [x] Fonksiyon/metot/modül çağrıları.
 - [x] Struct, enum, tuple, array, range aggregate'leri ve `ref`.
-- [ ] `match` ve lambda indirgemesi.
+- [x] `match`: literal/wildcard/varyant desenleri, guard'lar ve binding'ler.
+- [ ] Lambda indirgemesi.
 - [ ] Dizi iterasyonu ve destructuring.
 
 ### P1.3 MIR → LLVM
@@ -169,7 +170,8 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   kontrol akışı, string dönüşleri).
 - [x] Struct/tuple/array layout, aggregate construction ve alan/indeks
   projeksiyonları.
-- [ ] Enum layout ve `match` lowering.
+- [x] Enum layout (`{ i32, [N x i64] }`), varyant construction ve `match`
+  lowering.
 - [ ] MIR `mem2reg` ve temel sadeleştirmeler.
 
 ### P2 — Kendi x86-64 backend'i

@@ -1,8 +1,8 @@
 //! Human-readable MIR output used by tests and `aurora mir`.
 
 use crate::mir::{
-    AggregateKind, Callee, Function, Module, Place, Projection, Rvalue, Statement, Terminator,
-    VariantKind,
+    AggregateKind, Callee, Constant, Function, Module, Place, Projection, Rvalue, Statement,
+    Terminator, VariantKind,
 };
 use crate::types::MirType;
 use std::fmt::{self, Write};
@@ -165,6 +165,7 @@ impl fmt::Display for Rvalue {
                     AggregateKind::Range => write!(f, "range({fields})"),
                 }
             }
+            Self::Discriminant(place) => write!(f, "discriminant({place})"),
             Self::SizeOf(ty) => write!(f, "sizeof({ty})"),
             Self::AlignOf(ty) => write!(f, "alignof({ty})"),
         }
@@ -202,8 +203,17 @@ impl fmt::Display for Terminator {
 #[must_use]
 pub fn place_type(function: &Function, module: &Module, place: &Place) -> MirType {
     let mut ty = function.local_ty(place.local);
+    let mut variant: Option<(String, String)> = None;
     for projection in &place.projections {
         ty = match projection {
+            Projection::Downcast(name) => {
+                if let MirType::Enum(enum_name) = &ty {
+                    variant = Some((enum_name.clone(), name.clone()));
+                    MirType::Enum(enum_name.clone())
+                } else {
+                    MirType::Unknown
+                }
+            }
             Projection::Field(name) => match &ty {
                 MirType::Struct(struct_name) => module
                     .struct_def(struct_name)
@@ -211,12 +221,45 @@ pub fn place_type(function: &Function, module: &Module, place: &Place) -> MirTyp
                         definition.fields.iter().find(|field| &field.name == name)
                     })
                     .map_or(MirType::Unknown, |field| field.ty.clone()),
+                MirType::Enum(_) => match &variant {
+                    Some((enum_name, variant_name)) => module
+                        .enum_def(enum_name)
+                        .and_then(|definition| definition.variant(variant_name))
+                        .and_then(|definition| match &definition.kind {
+                            VariantKind::Struct(fields) => {
+                                fields.iter().find(|field| &field.name == name)
+                            }
+                            _ => None,
+                        })
+                        .map_or(MirType::Unknown, |field| field.ty.clone()),
+                    None => MirType::Unknown,
+                },
                 _ => MirType::Unknown,
             },
-            Projection::Index(_) => match &ty {
+            Projection::Index(index) => match &ty {
                 MirType::Array { element, .. } => (**element).clone(),
                 MirType::Ptr { inner, .. } => (**inner).clone(),
                 MirType::String => MirType::Char,
+                MirType::Enum(_) => match (&variant, index) {
+                    (
+                        Some((enum_name, variant_name)),
+                        crate::mir::Operand::Const(Constant::Int(i)),
+                    ) => module
+                        .enum_def(enum_name)
+                        .and_then(|definition| definition.variant(variant_name))
+                        .and_then(|definition| match &definition.kind {
+                            VariantKind::Tuple(types) => {
+                                usize::try_from(*i).ok().and_then(|i| types.get(i)).cloned()
+                            }
+                            VariantKind::Struct(fields) => usize::try_from(*i)
+                                .ok()
+                                .and_then(|i| fields.get(i))
+                                .map(|field| field.ty.clone()),
+                            VariantKind::Unit => None,
+                        })
+                        .unwrap_or(MirType::Unknown),
+                    _ => MirType::Unknown,
+                },
                 _ => MirType::Unknown,
             },
             Projection::Deref => match &ty {

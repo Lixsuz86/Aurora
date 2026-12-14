@@ -102,24 +102,79 @@ fn mir_ir_is_typed() {
 }
 
 #[test]
-fn mir_reports_enum_aggregates_as_unsupported() {
+fn mir_runs_enum_construction_and_match() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
     let program = analyze(
-        r#"
+        r"
 enum Shape {
-    Circle(radius: f64)
+    Empty
+    Circle(f64)
+    Rect(width: i64, height: i64)
+}
+
+def area(shape: Shape) -> f64 {
+    match shape {
+        Shape.Empty => 0.0
+        Shape.Circle(radius) => 3.0 * radius * radius
+        Shape.Rect(width, height) => (width * height) as f64
+    }
 }
 
 def main() {
-    let shape = Shape.Circle(1.0)
-    println("constructed")
+    println(area(Shape.Empty))
+    println(area(Shape.Circle(2.0)))
+    println(area(Shape.Rect(3, 4)))
 }
-"#,
+",
     );
+
     let module = lower_to_mir(&program).unwrap();
-    let error = generate_mir_ir(&module, None).unwrap_err();
-    let message = error.to_string();
-    assert!(message.contains("Shape"), "{message}");
-    assert!(message.contains("not supported"), "{message}");
+    let ir = generate_mir_ir(&module, None).unwrap();
+    assert!(ir.contains("{ i32, ["), "{ir}");
+
+    let output = run_native(&program, "enums-mir", true);
+    assert_eq!(output, "0.0\n12.0\n12.0\n");
+}
+
+#[test]
+fn mir_runs_enum_struct_variants_and_guards() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+enum Message {
+    Quit
+    Move { x: i64, y: i64 }
+    Change(i64, i64, i64)
+}
+
+def magnitude(message: Message) -> i64 {
+    match message {
+        Message.Move { x, y } if x > y => 1,
+        Message.Move { x, y } => 2,
+        Message.Change(a, b, c) => a + b + c,
+        _ => 0
+    }
+}
+
+def main() {
+    let near = Message.Move(x: 5, y: 1)
+    let far = Message.Move(x: 1, y: 5)
+    println(magnitude(near), magnitude(far))
+    println(magnitude(Message.Change(1, 2, 3)), magnitude(Message.Quit))
+}
+",
+    );
+
+    let output = run_native(&program, "enum-guards-mir", true);
+    assert_eq!(output, "1 2\n6 0\n");
 }
 
 #[test]
