@@ -149,6 +149,10 @@ impl<'a> Generator<'a> {
             "declare ptr @av_as_ptr(ptr)",
             "declare void @av_add(ptr, ptr, ptr)",
             "declare void @av_equal(ptr, ptr, ptr)",
+            "declare ptr @av_array_boxed_new(i64)",
+            "declare ptr @av_array_boxed_slot(ptr, i64)",
+            "declare void @av_array_box(ptr, ptr)",
+            "declare ptr @av_array_unbox(ptr)",
             "declare double @llvm.pow.f64(double, double)",
             "declare float @llvm.pow.f32(float, float)",
         ] {
@@ -437,6 +441,32 @@ impl FunctionGen<'_> {
                     )));
                 }
                 self.insert_fields(&aggregate_ty, dest_ty, fields)
+            }
+            (
+                AggregateKind::Array,
+                MirType::Array {
+                    size: None,
+                    element,
+                },
+            ) => {
+                let array = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {array} = call ptr @av_array_boxed_new(i64 {})",
+                    fields.len()
+                );
+                for (index, field) in fields.iter().enumerate() {
+                    let (value, ty) = self.emit_operand(field)?;
+                    let value = self.coerce(value, &ty, element)?;
+                    let boxed = self.box_value(value, element)?;
+                    let slot = self.temp();
+                    let _ = writeln!(
+                        self.body,
+                        "  {slot} = call ptr @av_array_boxed_slot(ptr {array}, i64 {index})"
+                    );
+                    let _ = writeln!(self.body, "  call void @av_copy(ptr {slot}, ptr {boxed})");
+                }
+                Ok((array, dest_ty.clone()))
             }
             (
                 AggregateKind::EnumVariant {
@@ -1208,6 +1238,12 @@ impl FunctionGen<'_> {
             MirType::Ptr { .. } => {
                 let _ = writeln!(self.body, "  call void @av_ptr(ptr {slot}, ptr {value})");
             }
+            MirType::Array { size: None, .. } => {
+                let _ = writeln!(
+                    self.body,
+                    "  call void @av_array_box(ptr {slot}, ptr {value})"
+                );
+            }
             MirType::Unit | MirType::Never => {
                 let _ = writeln!(self.body, "  call void @av_nil(ptr {slot})");
             }
@@ -1270,6 +1306,11 @@ impl FunctionGen<'_> {
             MirType::Ptr { .. } => {
                 let temp = self.temp();
                 let _ = writeln!(self.body, "  {temp} = call ptr @av_as_ptr(ptr {slot})");
+                Ok(temp)
+            }
+            MirType::Array { size: None, .. } => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = call ptr @av_array_unbox(ptr {slot})");
                 Ok(temp)
             }
             other => Err(CodegenError::Unsupported(format!(
@@ -1736,7 +1777,9 @@ fn llvm_value_type_inner(
         MirType::Float { bits: 32 } => Ok("float".to_string()),
         MirType::Float { bits: 64 } => Ok("double".to_string()),
         MirType::Char => Ok("i32".to_string()),
-        MirType::String | MirType::Ptr { .. } => Ok("ptr".to_string()),
+        MirType::String | MirType::Ptr { .. } | MirType::Array { size: None, .. } => {
+            Ok("ptr".to_string())
+        }
         MirType::Tuple(items) => {
             let mut fields = Vec::with_capacity(items.len());
             for item in items {
@@ -1789,7 +1832,7 @@ fn mir_type_size(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
         MirType::Bool => Ok(1),
         MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
         MirType::Char => Ok(4),
-        MirType::String | MirType::Ptr { .. } => Ok(8),
+        MirType::String | MirType::Ptr { .. } | MirType::Array { size: None, .. } => Ok(8),
         MirType::Array {
             element,
             size: Some(size),
@@ -1831,7 +1874,10 @@ fn mir_type_align(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
         MirType::Bool => Ok(1),
         MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
         MirType::Char => Ok(4),
-        MirType::String | MirType::Ptr { .. } | MirType::Enum(_) => Ok(8),
+        MirType::String
+        | MirType::Ptr { .. }
+        | MirType::Enum(_)
+        | MirType::Array { size: None, .. } => Ok(8),
         MirType::Array { element, .. } => mir_type_align(module, element),
         MirType::Tuple(items) => items.iter().try_fold(1u64, |align, item| {
             Ok::<u64, CodegenError>(align.max(mir_type_align(module, item)?))

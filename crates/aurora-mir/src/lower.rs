@@ -311,7 +311,7 @@ impl Signatures {
             | "ptr.write_i64" | "ptr.write_u64" | "ptr.write_f64" | "ptr.write_u8"
             | "ptr.write_cstr" | "write_i64" | "write_u64" | "write_f64" | "write_u8"
             | "write_cstr" | "array.sort" | "array.reverse" | "array.push" | "array.clear"
-            | "mem.free" | "mem.copy" | "mem.fill" | "free" => Some(MirType::Unit),
+            | "push" | "mem.free" | "mem.copy" | "mem.fill" | "free" => Some(MirType::Unit),
             "clock" | "time.now" | "time.elapsed" | "math.sqrt" | "math.pow" | "math.pi"
             | "math.floor" | "math.ceil" | "math.round" | "math.sin" | "math.cos" | "math.tan"
             | "math.log" | "math.exp" | "math.rand" | "ptr.read_f64" | "read_f64"
@@ -326,9 +326,8 @@ impl Signatures {
             | "bit.swap_bytes" | "bit.and" | "bit.or" | "bit.xor" | "bit.not" | "bit.shl"
             | "bit.shr" | "bit.from_hex" | "ptr.read_i64" | "ptr.read_u64" | "read_i64"
             | "read_u64" | "ptr.offset" | "array.len" | "array.index_of" | "str.len"
-            | "str.index_of" | "len" | "math.rand_int" | "map.len" | "set.len" | "channel.len" => {
-                Some(MirType::i64())
-            }
+            | "str.index_of" | "len" | "math.rand_int" | "map.len" | "set.len" | "channel.len"
+            | "array.sum" | "array.min" | "array.max" => Some(MirType::i64()),
             "ptr.read_u8" | "read_u8" => Some(MirType::Int {
                 signed: false,
                 bits: 8,
@@ -936,8 +935,17 @@ impl<'a> FunctionLowerer<'a> {
             ExprKind::TypeApply { callee, .. } => {
                 self.lower_expr(callee, dest);
             }
-            ExprKind::MemberAccess { .. } | ExprKind::Index { .. } => {
+            ExprKind::MemberAccess { .. } => {
                 if let Some(place) = self.lower_place(expr) {
+                    self.assign_use(expr.span, dest, Operand::Copy(place));
+                } else {
+                    self.error(expr.span, "expression is not a place");
+                }
+            }
+            ExprKind::Index { target, index } => {
+                if let MirType::Array { size: None, .. } = self.type_of_expr(target) {
+                    self.lower_dynamic_index(expr.span, target, index, dest);
+                } else if let Some(place) = self.lower_place(expr) {
                     self.assign_use(expr.span, dest, Operand::Copy(place));
                 } else {
                     self.error(expr.span, "expression is not a place");
@@ -1225,6 +1233,77 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
+    fn lower_dynamic_index(
+        &mut self,
+        span: aurora_ast::Span,
+        target: &Expr,
+        index: &Expr,
+        dest: Place,
+    ) {
+        let target_ty = self.type_of_expr(target);
+        let array = self.lower_operand(target, target_ty);
+        let index = self.lower_operand(index, MirType::i64());
+        self.assign(
+            span,
+            dest,
+            Rvalue::Call {
+                callee: Callee::Function("array.get".to_string()),
+                args: vec![array, index],
+            },
+        );
+    }
+
+    fn lower_dynamic_index_assignment(
+        &mut self,
+        span: aurora_ast::Span,
+        target: &Expr,
+        index: &Expr,
+        op: AssignOp,
+        value: &Expr,
+        element: MirType,
+    ) {
+        let target_ty = self.type_of_expr(target);
+        let array = self.lower_operand(target, target_ty);
+        let index_operand = self.lower_operand(index, MirType::i64());
+        let stored = if op == AssignOp::Assign {
+            self.lower_operand(value, element)
+        } else if let Some(bin_op) = assign_op(op) {
+            let current = self.temp("index", element.clone());
+            self.assign(
+                span,
+                current.clone(),
+                Rvalue::Call {
+                    callee: Callee::Function("array.get".to_string()),
+                    args: vec![array.clone(), index_operand.clone()],
+                },
+            );
+            let rhs = self.lower_operand(value, element.clone());
+            let updated = self.temp("index", element);
+            self.assign(
+                span,
+                updated.clone(),
+                Rvalue::Binary {
+                    op: bin_op,
+                    left: Operand::Copy(current),
+                    right: rhs,
+                },
+            );
+            Operand::Copy(updated)
+        } else {
+            self.error(span, "unsupported compound assignment operator");
+            return;
+        };
+        let unit = self.temp("set", MirType::Unit);
+        self.assign(
+            span,
+            unit,
+            Rvalue::Call {
+                callee: Callee::Function("array.set".to_string()),
+                args: vec![array, index_operand, stored],
+            },
+        );
+    }
+
     fn lower_assignment(
         &mut self,
         expr: &Expr,
@@ -1233,6 +1312,20 @@ impl<'a> FunctionLowerer<'a> {
         value: &Expr,
         _dest: Place,
     ) {
+        if let ExprKind::Index {
+            target: array,
+            index,
+        } = &target.kind
+        {
+            if let MirType::Array {
+                element,
+                size: None,
+            } = self.type_of_expr(array)
+            {
+                self.lower_dynamic_index_assignment(expr.span, array, index, op, value, *element);
+                return;
+            }
+        }
         let Some(place) = self.lower_place(target) else {
             self.error(target.span, "assignment target is not a place");
             return;
@@ -2039,13 +2132,27 @@ impl<'a> FunctionLowerer<'a> {
         match &expr.kind {
             ExprKind::Literal(literal) => Operand::Const(constant_from_literal(literal)),
             ExprKind::Variable(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. } => {
-                if let Some(place) = self.lower_place(expr) {
-                    Operand::Copy(place)
-                } else {
-                    let place = self.temp("operand", expected);
-                    self.lower_expr(expr, place.clone());
-                    Operand::Copy(place)
+                let dynamic_index = matches!(
+                    &expr.kind,
+                    ExprKind::Index { target, .. }
+                        if matches!(
+                            self.type_of_expr(target),
+                            MirType::Array { size: None, .. }
+                        )
+                );
+                if !dynamic_index {
+                    if let Some(place) = self.lower_place(expr) {
+                        return Operand::Copy(place);
+                    }
                 }
+                let expected = if expected == MirType::Unknown {
+                    self.type_of_expr(expr)
+                } else {
+                    expected
+                };
+                let place = self.temp("operand", expected);
+                self.lower_expr(expr, place.clone());
+                Operand::Copy(place)
             }
             _ => {
                 let expected = if expected == MirType::Unknown {

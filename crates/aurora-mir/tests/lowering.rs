@@ -373,6 +373,37 @@ def main() {
 }
 
 #[test]
+fn lowers_dynamic_array_indexing() {
+    let module = lower_ok(
+        r"
+def main() {
+    var values: [i64] = [1, 2]
+    values[0] = 3
+    println(values[0])
+}
+",
+    );
+
+    let main = module.function("main").expect("main should be lowered");
+    let values = main
+        .locals
+        .iter()
+        .find(|local| local.name == "values")
+        .expect("values local");
+    assert_eq!(
+        values.ty,
+        MirType::Array {
+            element: Box::new(MirType::i64()),
+            size: None
+        }
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("call array.get("), "{text}");
+    assert!(text.contains("call array.set("), "{text}");
+}
+
+#[test]
 fn verifier_rejects_missing_terminator() {
     let module = Module {
         functions: vec![Function {

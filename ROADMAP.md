@@ -175,6 +175,8 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 - [x] `extend` metot çağrıları, `mem.alloc::<T>` / `mem.free` ve ham pointer
   indeksleme.
 - [x] `ref` / adres-alma ve `cpu`/`bit`/`ptr` intrinsic dönüş tipleri.
+- [x] Boyutsuz `[T]` dinamik array'leri: literal, `push`, `len`, `sum` ve
+  `arr[i]` okuma/yazma.
 - [ ] Generic fonksiyon/tip monomorfizasyonu.
 - [ ] Protokol nesneleri ve dinamik dispatch.
 - [ ] MIR `mem2reg` ve temel sadeleştirmeler.

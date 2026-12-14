@@ -133,6 +133,13 @@ cast'leri, `if`/`while`/`loop` kontrol akışını, doğrudan çağrıları,
 sabit boyutlu array'ler LLVM literal aggregate tipleriyle taşınır; alan ve
 indeks projeksiyonları GEP ile üretilir.
 
+Boyutsuz `[T]` array'leri runtime'ın dinamik dizi nesnesiyle temsil edilir:
+MIR değeri `AvArray*` pointer'ıdır, literal'ler `av_array_boxed_new` ile
+kurulur ve elemanlar `Av` slot'larına kutulanır. `arr[i]` okuma/yazma
+`array.get` / `array.set` native çağrılarına, `push`/`len`/`array.sum` ise
+mevcut `%av` ABI'sine indirgenir; böylece dizi parametreleri ve dönüşleri
+VM ile aynı mutasyon semantiğini paylaşır.
+
 Enum'lar `{ i32, [N x i64] }` olarak temsil edilir: etiket ilk alanda,
 varyant payload'ı kelime boyutunda hizalanmış dizide durur. `match`, etiket
 karşılaştırmalarına ve varyant payload projeksiyonlarına indirgenir. Payload

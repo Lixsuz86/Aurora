@@ -375,6 +375,38 @@ def main() {
 }
 
 #[test]
+fn mir_runs_dynamic_arrays() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+def total(values: [i64]) -> i64 {
+    var sum = 0
+    var i = 0
+    while i < len(values) {
+        sum += values[i]
+        i += 1
+    }
+    sum
+}
+
+def main() {
+    var values: [i64] = [3, 4]
+    push(values, 5)
+    values[0] = 10
+    println(total(values), len(values), values[1])
+}
+",
+    );
+
+    let output = run_native(&program, "dynamic-arrays-mir", true);
+    assert_eq!(output, "19 3 4\n");
+}
+
+#[test]
 fn mir_infers_script_return_type() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native execution test");

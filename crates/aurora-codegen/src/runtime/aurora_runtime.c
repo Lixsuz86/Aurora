@@ -792,6 +792,27 @@ void av_array_new(Av *out, int64_t count, Av *items) {
     out->p = array;
 }
 
+/* Allocates an uninitialised array for the typed MIR array literal path. */
+AvArray *av_array_boxed_new(int64_t count) {
+    return av_array_alloc(count);
+}
+
+/* Returns a pointer to the boxed element slot at `index`. */
+void *av_array_boxed_slot(AvArray *array, int64_t index) {
+    av_need(index >= 0 && index < array->len, "array index out of bounds");
+    return &array->items[index];
+}
+
+void av_array_box(Av *out, AvArray *array) {
+    av_nil(out);
+    out->tag = AV_ARRAY;
+    out->p = array;
+}
+
+AvArray *av_array_unbox(Av *value) {
+    return av_as_array(value);
+}
+
 static int64_t av_normalize_index(int64_t index, int64_t len) {
     return index < 0 ? len + index : index;
 }
