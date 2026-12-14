@@ -178,36 +178,6 @@ def main() {
 }
 
 #[test]
-fn mir_reports_methods_as_unsupported() {
-    let program = analyze(
-        r"
-struct Point {
-    x: i64
-}
-
-extend Point {
-    def sum(self) -> i64 {
-        self.x
-    }
-}
-
-def main() {
-    let p = Point(x: 1)
-    println(p.sum())
-}
-",
-    );
-    // The aggregate literal fails first, so only assert that the pipeline
-    // reports a clear unsupported-construct diagnostic.
-    let module = lower_to_mir(&program).unwrap();
-    let error = generate_mir_ir(&module, None).unwrap_err();
-    assert!(
-        error.to_string().contains("not supported"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
 fn mir_matches_bytecode_native_output() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native differential test");
@@ -309,4 +279,62 @@ def main() {
 
     let output = run_native(&program, "aggregates-mir", true);
     assert_eq!(output, "3 4\n10 99 30\n4 5\n");
+}
+
+#[test]
+fn mir_runs_extension_methods() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+struct Point {
+    x: i64
+    y: i64
+}
+
+extend Point {
+    def sum(self) -> i64 {
+        self.x + self.y
+    }
+
+    def scaled(self, factor: i64) -> i64 {
+        self.x * factor
+    }
+}
+
+def main() {
+    let point = Point(x: 3, y: 4)
+    println(point.sum(), point.scaled(10))
+}
+",
+    );
+
+    let output = run_native(&program, "methods-mir", true);
+    assert_eq!(output, "7 30\n");
+}
+
+#[test]
+fn mir_infers_script_return_type() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+let answer = 40 + 2
+return answer
+",
+    );
+
+    let module = lower_to_mir(&program).unwrap();
+    let main = module.function("main").expect("script main");
+    assert_eq!(main.return_ty, aurora_mir::MirType::i64());
+
+    let bytecode = run_native(&program, "script-bytecode", false);
+    let mir = run_native(&program, "script-mir", true);
+    assert_eq!(mir, bytecode);
 }

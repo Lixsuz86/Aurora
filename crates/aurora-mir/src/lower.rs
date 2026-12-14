@@ -452,6 +452,7 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
                         &decl.name.name,
                         decl,
                         &signatures,
+                        false,
                         &mut errors,
                     ));
                 }
@@ -471,6 +472,7 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
                             &name,
                             method,
                             &signatures,
+                            false,
                             &mut errors,
                         ));
                     }
@@ -484,6 +486,7 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
                             &name,
                             method,
                             &signatures,
+                            false,
                             &mut errors,
                         ));
                     }
@@ -523,9 +526,13 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
                 is_async: false,
                 has_body: true,
             };
-            module
-                .functions
-                .push(lower_function("main", &decl, &signatures, &mut errors));
+            module.functions.push(lower_function(
+                "main",
+                &decl,
+                &signatures,
+                true,
+                &mut errors,
+            ));
         }
     }
 
@@ -540,9 +547,10 @@ fn lower_function(
     name: &str,
     decl: &FunctionDecl,
     signatures: &Signatures,
+    infer_return: bool,
     errors: &mut Vec<LowerError>,
 ) -> Function {
-    let mut lowerer = FunctionLowerer::new(name, decl, signatures, errors);
+    let mut lowerer = FunctionLowerer::new(name, decl, signatures, infer_return, errors);
     lowerer.lower();
     lowerer.finish()
 }
@@ -567,6 +575,7 @@ struct FunctionLowerer<'a> {
     scopes: Vec<HashMap<String, LocalId>>,
     loops: Vec<LoopContext>,
     signatures: &'a Signatures,
+    infer_return: bool,
     errors: &'a mut Vec<LowerError>,
 }
 
@@ -575,6 +584,7 @@ impl<'a> FunctionLowerer<'a> {
         name: &str,
         decl: &'a FunctionDecl,
         signatures: &'a Signatures,
+        infer_return: bool,
         errors: &'a mut Vec<LowerError>,
     ) -> Self {
         let type_params = type_param_names(&decl.type_params);
@@ -595,6 +605,7 @@ impl<'a> FunctionLowerer<'a> {
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
             signatures,
+            infer_return,
             errors,
         };
 
@@ -783,6 +794,14 @@ impl<'a> FunctionLowerer<'a> {
                 self.lower_expr(initializer, Place::local(local));
             }
             StmtKind::Return(value) => {
+                if self.infer_return && self.return_ty.is_unit() {
+                    if let Some(expr) = value {
+                        let ty = self.type_of_expr(expr);
+                        if !ty.is_unit() && ty != MirType::Never && ty != MirType::Unknown {
+                            self.return_ty = ty;
+                        }
+                    }
+                }
                 let operand = value
                     .as_ref()
                     .map(|expr| self.lower_operand(expr, self.return_ty.clone()));

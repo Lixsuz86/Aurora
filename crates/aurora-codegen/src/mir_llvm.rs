@@ -945,12 +945,75 @@ impl FunctionGen<'_> {
     ) -> Result<(String, MirType), CodegenError> {
         match callee {
             Callee::Function(name) => self.emit_function_call(name, args, dest_ty),
-            Callee::Method { name, .. } => Err(CodegenError::Unsupported(format!(
-                "method call `{name}` is not supported by the MIR native backend yet"
-            ))),
+            Callee::Method { receiver, name } => self.emit_method_call(receiver, name, args),
             Callee::Intrinsic(name) => Err(CodegenError::Unsupported(format!(
                 "intrinsic `{name}` is not supported by the MIR native backend yet"
             ))),
+        }
+    }
+
+    fn emit_method_call(
+        &mut self,
+        receiver: &Operand,
+        name: &str,
+        args: &[Operand],
+    ) -> Result<(String, MirType), CodegenError> {
+        let (receiver_value, receiver_ty) = self.emit_operand(receiver)?;
+        let target = match &receiver_ty {
+            MirType::Struct(target) | MirType::Enum(target) => target.clone(),
+            other => {
+                return Err(CodegenError::Unsupported(format!(
+                    "method call `{name}` on MIR type `{other}` is not supported by the MIR native backend"
+                )));
+            }
+        };
+        let function_name = format!("{target}.{name}");
+        let Some(id) = self.function_ids.get(&function_name).copied() else {
+            return Err(CodegenError::Unsupported(format!(
+                "method `{function_name}` is not defined in the MIR module"
+            )));
+        };
+        let function = self
+            .module
+            .function(&function_name)
+            .expect("id map only holds known functions");
+        if args.len() + 1 != function.params.len() {
+            return Err(CodegenError::Unsupported(format!(
+                "method `{function_name}` expects {} arguments but got {}",
+                function.params.len() - 1,
+                args.len()
+            )));
+        }
+
+        let receiver_param = function.local_ty(function.params[0]);
+        let receiver_value = self.coerce(receiver_value, &receiver_ty, &receiver_param)?;
+        let mut arguments = Vec::with_capacity(function.params.len());
+        arguments.push(format!(
+            "{} {receiver_value}",
+            llvm_value_type(self.module, &receiver_param)?
+        ));
+        for (arg, param) in args.iter().zip(function.params.iter().skip(1)) {
+            let param_ty = function.local_ty(*param);
+            let (value, ty) = self.emit_operand(arg)?;
+            let value = self.coerce(value, &ty, &param_ty)?;
+            arguments.push(format!(
+                "{} {value}",
+                llvm_value_type(self.module, &param_ty)?
+            ));
+        }
+
+        let return_ty = llvm_value_type(self.module, &function.return_ty)?;
+        if return_ty == "void" {
+            let _ = writeln!(self.body, "  call void @fn.{id}({})", arguments.join(", "));
+            Ok((String::new(), MirType::Unit))
+        } else {
+            let temp = self.temp();
+            let _ = writeln!(
+                self.body,
+                "  {temp} = call {return_ty} @fn.{id}({})",
+                arguments.join(", ")
+            );
+            Ok((temp, function.return_ty.clone()))
         }
     }
 
