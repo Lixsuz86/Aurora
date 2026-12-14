@@ -140,13 +140,21 @@ alanları şimdilik yalnızca kelimeye sığan skaler/pointer tipleri olabilir;
 string literal desenleri ve iç içe aggregate payload'ları `Unsupported`
 olarak raporlanır.
 
+`extend` bloklarındaki metotlar `Type.method` adıyla ayrı MIR fonksiyonlarına
+indirgenir; çağrılar alıcıyı ilk argüman olarak geçirir. `mem.alloc::<T>(n)`
+`MutPtr<T>` döndürür ve eleman boyutuyla çarpılan bayt sayısı runtime
+allocator'ına verilir; `mem.free` aynı ABI üzerinden serbest bırakır. Ham
+pointer indeksleme (`ptr[i]`) GEP tabanlı yükleme/yazmaya dönüşür.
+
 ## Sonraki adım
 
 P1'in devamı:
 
 1. Lambda ve dizi iterasyonu indirgemesi.
-2. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
-3. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.
+2. Generic fonksiyon/tip monomorfizasyonu.
+3. Protokol nesneleri ve dinamik dispatch.
+4. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
+5. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.
 
 Kendi x86-64 backend'i (P2), MIR oturduktan sonra aynı temsil üzerinden
 başlayacaktır.

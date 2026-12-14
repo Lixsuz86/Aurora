@@ -172,6 +172,10 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   projeksiyonları.
 - [x] Enum layout (`{ i32, [N x i64] }`), varyant construction ve `match`
   lowering.
+- [x] `extend` metot çağrıları, `mem.alloc::<T>` / `mem.free` ve ham pointer
+  indeksleme.
+- [ ] Generic fonksiyon/tip monomorfizasyonu.
+- [ ] Protokol nesneleri ve dinamik dispatch.
 - [ ] MIR `mem2reg` ve temel sadeleştirmeler.
 
 ### P2 — Kendi x86-64 backend'i

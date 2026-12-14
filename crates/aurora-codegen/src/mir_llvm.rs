@@ -1028,6 +1028,13 @@ impl FunctionGen<'_> {
             return Ok((String::new(), MirType::Unit));
         }
 
+        if name == "mem.alloc" {
+            return self.emit_mem_alloc(args, dest_ty);
+        }
+        if name == "mem.free" {
+            return self.emit_native_call("av_native_free", args, dest_ty);
+        }
+
         if let Some(id) = self.function_ids.get(name).copied() {
             let function = self
                 .module
@@ -1082,23 +1089,36 @@ impl FunctionGen<'_> {
         args: &[Operand],
         dest_ty: &MirType,
     ) -> Result<(String, MirType), CodegenError> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.emit_operand(arg)?);
+        }
+        self.emit_native_call_values(symbol, &values, dest_ty)
+    }
+
+    fn emit_native_call_values(
+        &mut self,
+        symbol: &str,
+        values: &[(String, MirType)],
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
         let out = self.av_slot();
-        if args.is_empty() {
+        if values.is_empty() {
             let _ = writeln!(
                 self.body,
                 "  call void @{symbol}(ptr {out}, ptr null, i64 0)"
             );
         } else {
             let array = self.temp();
-            let _ = writeln!(self.body, "  {array} = alloca [{} x %av]", args.len());
-            for (index, arg) in args.iter().enumerate() {
-                let (value, ty) = self.emit_operand(arg)?;
-                let boxed = self.box_value(value, &ty)?;
+            let _ = writeln!(self.body, "  {array} = alloca [{} x %av]", values.len());
+            for (index, (value, ty)) in values.iter().enumerate() {
+                let value = value.clone();
+                let boxed = self.box_value(value, ty)?;
                 let element = self.temp();
                 let _ = writeln!(
                     self.body,
                     "  {element} = getelementptr [{} x %av], ptr {array}, i64 0, i64 {index}",
-                    args.len()
+                    values.len()
                 );
                 let _ = writeln!(
                     self.body,
@@ -1108,12 +1128,38 @@ impl FunctionGen<'_> {
             let _ = writeln!(
                 self.body,
                 "  call void @{symbol}(ptr {out}, ptr {array}, i64 {})",
-                args.len()
+                values.len()
             );
         }
 
         let value = self.unbox(&out, dest_ty)?;
         Ok((value, dest_ty.clone()))
+    }
+
+    fn emit_mem_alloc(
+        &mut self,
+        args: &[Operand],
+        dest_ty: &MirType,
+    ) -> Result<(String, MirType), CodegenError> {
+        let Some(count) = args.first() else {
+            return Err(CodegenError::Unsupported(
+                "mem.alloc expects an element count".to_string(),
+            ));
+        };
+        let (count, count_ty) = self.emit_operand(count)?;
+        let count = self.coerce(count, &count_ty, &MirType::i64())?;
+        let element_size = match dest_ty {
+            MirType::Ptr { inner, .. } => mir_type_size(self.module, inner)?,
+            _ => 1,
+        };
+        let bytes = if element_size == 1 {
+            count
+        } else {
+            let temp = self.temp();
+            let _ = writeln!(self.body, "  {temp} = mul i64 {count}, {element_size}");
+            temp
+        };
+        self.emit_native_call_values("av_native_alloc", &[(bytes, MirType::i64())], dest_ty)
     }
 
     fn emit_print(&mut self, args: &[Operand], newline: bool) -> Result<(), CodegenError> {

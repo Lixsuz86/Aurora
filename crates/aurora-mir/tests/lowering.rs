@@ -338,6 +338,41 @@ fn verifier_rejects_type_mismatch() {
 }
 
 #[test]
+fn lowers_raw_memory_intrinsics() {
+    let module = lower_ok(
+        r"
+def main() {
+    let ptr = mem.alloc::<i64>(2)
+    raw {
+        ptr[0] = 7
+        ptr[1] = 35
+        println(ptr[0] + ptr[1])
+        mem.free(ptr)
+    }
+}
+",
+    );
+
+    let main = module.function("main").expect("main should be lowered");
+    let ptr = main
+        .locals
+        .iter()
+        .find(|local| local.name == "ptr")
+        .expect("ptr local");
+    assert_eq!(
+        ptr.ty,
+        MirType::Ptr {
+            inner: Box::new(MirType::i64()),
+            mutable: true
+        }
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("call mem.alloc("), "{text}");
+    assert!(text.contains("call mem.free("), "{text}");
+}
+
+#[test]
 fn verifier_rejects_missing_terminator() {
     let module = Module {
         functions: vec![Function {

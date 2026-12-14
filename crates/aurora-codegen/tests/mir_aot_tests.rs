@@ -317,6 +317,31 @@ def main() {
 }
 
 #[test]
+fn mir_runs_raw_memory_intrinsics() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+def main() {
+    let ptr = mem.alloc::<i64>(2)
+    raw {
+        ptr[0] = 7
+        ptr[1] = 35
+        println(ptr[0] + ptr[1])
+        mem.free(ptr)
+    }
+}
+",
+    );
+
+    let output = run_native(&program, "raw-memory-mir", true);
+    assert_eq!(output, "42\n");
+}
+
+#[test]
 fn mir_infers_script_return_type() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native execution test");

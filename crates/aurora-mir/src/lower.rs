@@ -307,7 +307,8 @@ impl Signatures {
 
     fn builtin_return(name: &str) -> Option<MirType> {
         match name {
-            "println" | "print" | "assert" | "panic" | "exit" => Some(MirType::Unit),
+            "println" | "print" | "assert" | "panic" | "exit" | "mem.free" | "mem.copy"
+            | "mem.fill" => Some(MirType::Unit),
             "math.sqrt" | "math.pow" | "math.pi" | "math.floor" | "math.ceil" => {
                 Some(MirType::f64())
             }
@@ -2263,6 +2264,24 @@ impl<'a> FunctionLowerer<'a> {
         if let Some(path) = expr_path_parts(callee) {
             if let Some((enum_name, _)) = self.enum_variant_path(&path) {
                 return MirType::Enum(enum_name);
+            }
+        }
+
+        if let ExprKind::TypeApply { callee, type_args } = &callee.kind {
+            if let Some(path) = expr_path_parts(callee) {
+                let name = path
+                    .iter()
+                    .map(|part| part.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if name == "mem.alloc" {
+                    if let Some(ty) = type_args.first() {
+                        return MirType::Ptr {
+                            inner: Box::new(resolve_type_expr(ty, &[])),
+                            mutable: true,
+                        };
+                    }
+                }
             }
         }
 
