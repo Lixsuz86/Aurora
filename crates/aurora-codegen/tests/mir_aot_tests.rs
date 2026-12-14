@@ -342,6 +342,39 @@ def main() {
 }
 
 #[test]
+fn mir_runs_low_level_intrinsics_and_references() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+def main() {
+    println(bit.count_ones(0b1011_0110))
+    println(bit.rotl(1, 8))
+
+    let value = 99
+    let reference = ref value
+    raw {
+        println(reference[0])
+    }
+
+    raw {
+        let cell: MutPtr<i64> = alloc(8)
+        ptr.write_i64(cell, 7)
+        println(ptr.read_i64(cell))
+        free(cell)
+    }
+}
+",
+    );
+
+    let output = run_native(&program, "low-level-mir", true);
+    assert_eq!(output, "5\n256\n99\n7\n");
+}
+
+#[test]
 fn mir_infers_script_return_type() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native execution test");

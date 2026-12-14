@@ -378,10 +378,16 @@ impl FunctionGen<'_> {
             Rvalue::AlignOf(ty) => {
                 Ok((mir_type_align(self.module, ty)?.to_string(), MirType::i64()))
             }
-            Rvalue::AddressOf { .. } => Err(CodegenError::Unsupported(
-                "taking an address (`ref`) is not supported by the MIR native backend yet"
-                    .to_string(),
-            )),
+            Rvalue::AddressOf { place, mutable } => {
+                let (pointer, ty) = self.place_pointer(place)?;
+                Ok((
+                    pointer,
+                    MirType::Ptr {
+                        inner: Box::new(ty),
+                        mutable: *mutable,
+                    },
+                ))
+            }
             Rvalue::Aggregate { kind, fields } => self.emit_aggregate(kind, fields, dest_ty),
         }
     }

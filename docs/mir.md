@@ -144,7 +144,13 @@ olarak raporlanır.
 indirgenir; çağrılar alıcıyı ilk argüman olarak geçirir. `mem.alloc::<T>(n)`
 `MutPtr<T>` döndürür ve eleman boyutuyla çarpılan bayt sayısı runtime
 allocator'ına verilir; `mem.free` aynı ABI üzerinden serbest bırakır. Ham
-pointer indeksleme (`ptr[i]`) GEP tabanlı yükleme/yazmaya dönüşür.
+pointer indeksleme (`ptr[i]`) GEP tabanlı yükleme/yazmaya dönüşür. `ref`
+ifadeleri yerel bir place'in adresini üretir, böylece `ref x` sonrası
+`pointer[0]` okuma/yazma aynı GEP yolunu kullanır.
+
+`cpu`, `bit`, `ptr` ve `math`/`str` modüllerinin sabit dönüş tipleri MIR
+tip çözümüne eklendi; bu çağrılar `%av` ABI üzerinden native runtime
+fonksiyonlarına bağlanır.
 
 ## Sonraki adım
 

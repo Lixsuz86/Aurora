@@ -307,15 +307,39 @@ impl Signatures {
 
     fn builtin_return(name: &str) -> Option<MirType> {
         match name {
-            "println" | "print" | "assert" | "panic" | "exit" | "mem.free" | "mem.copy"
-            | "mem.fill" => Some(MirType::Unit),
-            "math.sqrt" | "math.pow" | "math.pi" | "math.floor" | "math.ceil" => {
-                Some(MirType::f64())
+            "println" | "print" | "assert" | "assert_eq" | "panic" | "exit" | "time.sleep_ms"
+            | "ptr.write_i64" | "ptr.write_u64" | "ptr.write_f64" | "ptr.write_u8"
+            | "ptr.write_cstr" | "write_i64" | "write_u64" | "write_f64" | "write_u8"
+            | "write_cstr" | "array.sort" | "array.reverse" | "array.push" | "array.clear"
+            | "mem.free" | "mem.copy" | "mem.fill" | "free" => Some(MirType::Unit),
+            "clock" | "time.now" | "time.elapsed" | "math.sqrt" | "math.pow" | "math.pi"
+            | "math.floor" | "math.ceil" | "math.round" | "math.sin" | "math.cos" | "math.tan"
+            | "math.log" | "math.exp" | "math.rand" | "ptr.read_f64" | "read_f64"
+            | "str.parse_float" => Some(MirType::f64()),
+            "str.trim" | "str.upper" | "str.lower" | "str.replace" | "str.join"
+            | "str.substring" | "str.repeat" | "str.from" | "str.lines" | "cpu.arch" | "cpu.os"
+            | "bit.to_hex" | "ptr.read_cstr" | "read_cstr" => Some(MirType::String),
+            "str.contains" | "str.starts_with" | "str.ends_with" | "str.is_empty"
+            | "ptr.is_null" | "is_null" | "array.contains" => Some(MirType::Bool),
+            "str.parse_int" | "cpu.cores" | "cpu.page_size" | "bit.count_ones"
+            | "bit.leading_zeros" | "bit.trailing_zeros" | "bit.rotl" | "bit.rotr"
+            | "bit.swap_bytes" | "bit.and" | "bit.or" | "bit.xor" | "bit.not" | "bit.shl"
+            | "bit.shr" | "bit.from_hex" | "ptr.read_i64" | "ptr.read_u64" | "read_i64"
+            | "read_u64" | "ptr.offset" | "array.len" | "array.index_of" | "str.len"
+            | "str.index_of" | "len" | "math.rand_int" | "map.len" | "set.len" | "channel.len" => {
+                Some(MirType::i64())
             }
-            "str.trim" | "str.upper" | "str.lower" | "str.replace" | "str.join" => {
-                Some(MirType::String)
-            }
-            "array.len" | "str.len" | "map.len" | "set.len" | "channel.len" => Some(MirType::i64()),
+            "ptr.read_u8" | "read_u8" => Some(MirType::Int {
+                signed: false,
+                bits: 8,
+            }),
+            "ptr.null" | "null" | "alloc" => Some(MirType::Ptr {
+                inner: Box::new(MirType::Int {
+                    signed: false,
+                    bits: 8,
+                }),
+                mutable: true,
+            }),
             _ => None,
         }
     }
@@ -2274,11 +2298,11 @@ impl<'a> FunctionLowerer<'a> {
                     .map(|part| part.name.as_str())
                     .collect::<Vec<_>>()
                     .join(".");
-                if name == "mem.alloc" {
+                if name == "mem.alloc" || name == "ptr.null" {
                     if let Some(ty) = type_args.first() {
                         return MirType::Ptr {
                             inner: Box::new(resolve_type_expr(ty, &[])),
-                            mutable: true,
+                            mutable: name == "mem.alloc",
                         };
                     }
                 }
