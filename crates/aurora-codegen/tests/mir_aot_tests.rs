@@ -407,6 +407,36 @@ def main() {
 }
 
 #[test]
+fn mir_runs_generic_functions() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r#"
+def identity<T>(value: T) -> T {
+    value
+}
+
+def choose<T>(a: T, b: T) -> T {
+    a
+}
+
+def main() {
+    let number = identity::<i64>(42)
+    let text = identity("aurora")
+    let picked = choose(7, 8)
+    println(number, text, picked)
+}
+"#,
+    );
+
+    let output = run_native(&program, "generic-functions-mir", true);
+    assert_eq!(output, "42 aurora 7\n");
+}
+
+#[test]
 fn mir_infers_script_return_type() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native execution test");

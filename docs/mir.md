@@ -159,12 +159,18 @@ ifadeleri yerel bir place'in adresini üretir, böylece `ref x` sonrası
 tip çözümüne eklendi; bu çağrılar `%av` ABI üzerinden native runtime
 fonksiyonlarına bağlanır.
 
+Generic fonksiyonlar çağrı yerinde monomorfize edilir: tip argümanları açık
+`f::<T>(...)` sözdiziminden veya argüman tiplerinden çıkarılır, fonksiyon
+`f$i64` gibi manglanmış adla ayrı bir MIR fonksiyonu olarak kuyruğa alınır ve
+gövdesi bu tip bağlamalarıyla indirgenir. Tip argümanı çıkarılamayan çağrılar
+`LowerError` üretir. Generic tip (struct/enum) instansiyasyonu henüz yoktur.
+
 ## Sonraki adım
 
 P1'in devamı:
 
 1. Lambda ve dizi iterasyonu indirgemesi.
-2. Generic fonksiyon/tip monomorfizasyonu.
+2. Generic struct/enum ve generic `extend` metot monomorfizasyonu.
 3. Protokol nesneleri ve dinamik dispatch.
 4. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
 5. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.

@@ -404,6 +404,49 @@ def main() {
 }
 
 #[test]
+fn monomorphises_generic_functions() {
+    let module = lower_ok(
+        r#"
+def identity<T>(value: T) -> T {
+    value
+}
+
+def main() {
+    let number = identity::<i64>(42)
+    let text = identity("aurora")
+    println(number, text)
+}
+"#,
+    );
+
+    let main = module.function("main").expect("main should be lowered");
+    let text = print_module(&module);
+    assert!(module.function("identity").is_none());
+    assert_eq!(
+        module
+            .function("identity$i64")
+            .expect("i64 instance")
+            .return_ty,
+        MirType::i64()
+    );
+    assert_eq!(
+        module
+            .function("identity$string")
+            .expect("string instance")
+            .return_ty,
+        MirType::String
+    );
+    let number = main
+        .locals
+        .iter()
+        .find(|local| local.name == "number")
+        .expect("number local");
+    assert_eq!(number.ty, MirType::i64());
+    assert!(text.contains("call identity$i64("), "{text}");
+    assert!(text.contains("call identity$string("), "{text}");
+}
+
+#[test]
 fn verifier_rejects_missing_terminator() {
     let module = Module {
         functions: vec![Function {

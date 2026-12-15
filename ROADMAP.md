@@ -177,7 +177,8 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 - [x] `ref` / adres-alma ve `cpu`/`bit`/`ptr` intrinsic dönüş tipleri.
 - [x] Boyutsuz `[T]` dinamik array'leri: literal, `push`, `len`, `sum` ve
   `arr[i]` okuma/yazma.
-- [ ] Generic fonksiyon/tip monomorfizasyonu.
+- [x] Generic fonksiyon monomorfizasyonu (açık/kapalı tip argümanı, manglama).
+- [ ] Generic struct/enum ve generic `extend` metot monomorfizasyonu.
 - [ ] Protokol nesneleri ve dinamik dispatch.
 - [ ] MIR `mem2reg` ve temel sadeleştirmeler.
 
