@@ -437,6 +437,48 @@ def main() {
 }
 
 #[test]
+fn mir_runs_generic_structs_and_methods() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r#"
+struct Point<T> {
+    x: T
+    y: T
+}
+
+extend Point<T> {
+    def first(self) -> T {
+        self.x
+    }
+
+    def copy(self) -> Point<T> {
+        Point(x: self.x, y: self.y)
+    }
+}
+
+def make_pair<T>(a: T, b: T) -> Point<T> {
+    Point(x: a, y: b)
+}
+
+def main() {
+    let point: Point<i64> = Point(x: 3, y: 4)
+    let pair = make_pair(10, 20)
+    let copied = point.copy()
+    let text = Point(x: "a", y: "b")
+    println(point.first(), pair.x + pair.y, copied.y, text.x)
+}
+"#,
+    );
+
+    let output = run_native(&program, "generic-structs-mir", true);
+    assert_eq!(output, "3 30 4 a\n");
+}
+
+#[test]
 fn mir_infers_script_return_type() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native execution test");

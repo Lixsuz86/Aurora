@@ -447,6 +447,63 @@ def main() {
 }
 
 #[test]
+fn monomorphises_generic_structs_and_methods() {
+    let module = lower_ok(
+        r"
+struct Point<T> {
+    x: T
+    y: T
+}
+
+extend Point<T> {
+    def first(self) -> T {
+        self.x
+    }
+}
+
+def make_pair<T>(a: T, b: T) -> Point<T> {
+    Point(x: a, y: b)
+}
+
+def main() {
+    let point: Point<i64> = Point(x: 3, y: 4)
+    let pair = make_pair(10, 20)
+    println(point.first(), pair.x + pair.y, point.x)
+}
+",
+    );
+
+    let point = module
+        .structs
+        .iter()
+        .find(|item| item.name == "Point$i64")
+        .expect("Point<i64> instance");
+    assert_eq!(point.fields.len(), 2);
+    assert_eq!(point.fields[0].ty, MirType::i64());
+    assert!(module.function("Point").is_none());
+    assert!(module.function("Point.first").is_none());
+    assert_eq!(
+        module
+            .function("Point$i64.first")
+            .expect("method instance")
+            .return_ty,
+        MirType::i64()
+    );
+    assert_eq!(
+        module
+            .function("make_pair$i64")
+            .expect("generic function instance")
+            .return_ty,
+        MirType::Struct("Point$i64".to_string())
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("struct Point$i64("), "{text}");
+    assert!(text.contains("call _0.first()"), "{text}");
+    assert!(text.contains("call make_pair$i64("), "{text}");
+}
+
+#[test]
 fn verifier_rejects_missing_terminator() {
     let module = Module {
         functions: vec![Function {

@@ -178,7 +178,8 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 - [x] Boyutsuz `[T]` dinamik array'leri: literal, `push`, `len`, `sum` ve
   `arr[i]` okuma/yazma.
 - [x] Generic fonksiyon monomorfizasyonu (açık/kapalı tip argümanı, manglama).
-- [ ] Generic struct/enum ve generic `extend` metot monomorfizasyonu.
+- [x] Generic struct ve generic `extend` metot monomorfizasyonu.
+- [ ] Generic enum monomorfizasyonu.
 - [ ] Protokol nesneleri ve dinamik dispatch.
 - [ ] MIR `mem2reg` ve temel sadeleştirmeler.
 

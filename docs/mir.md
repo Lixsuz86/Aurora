@@ -163,14 +163,21 @@ Generic fonksiyonlar çağrı yerinde monomorfize edilir: tip argümanları aç�
 `f::<T>(...)` sözdiziminden veya argüman tiplerinden çıkarılır, fonksiyon
 `f$i64` gibi manglanmış adla ayrı bir MIR fonksiyonu olarak kuyruğa alınır ve
 gövdesi bu tip bağlamalarıyla indirgenir. Tip argümanı çıkarılamayan çağrılar
-`LowerError` üretir. Generic tip (struct/enum) instansiyasyonu henüz yoktur.
+`LowerError` üretir.
+
+Generic struct'lar da `Point$i64` gibi manglanmış adlarla talep üzerine
+örneklenir: alan tipleri tip bağlamalarıyla çözülür, `Point<i64>` tip
+ifadeleri ve `Point(x: ...)` literalleri bu örneğe yönlendirilir; anotasyon
+yoksa alan değerlerinden tip argümanları çıkarılır. Generic `extend` blokları
+`Point$i64.first` gibi alıcı örneğine özel metot fonksiyonları üretir.
+Generic enum instansiyasyonu henüz yoktur.
 
 ## Sonraki adım
 
 P1'in devamı:
 
 1. Lambda ve dizi iterasyonu indirgemesi.
-2. Generic struct/enum ve generic `extend` metot monomorfizasyonu.
+2. Generic enum monomorfizasyonu ve generic enum desenleri.
 3. Protokol nesneleri ve dinamik dispatch.
 4. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
 5. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.

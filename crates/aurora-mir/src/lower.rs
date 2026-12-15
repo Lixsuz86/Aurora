@@ -13,7 +13,7 @@ use crate::mir::{
 use crate::types::{mir_type_from_name, MirType};
 use aurora_ast::{
     AssignOp, BinaryOp, Block, CallArg, Expr, ExprKind, FunctionDecl, Ident, ItemKind, Literal,
-    Pattern, PatternKind, Program, Stmt, StmtKind, TypeExpr, TypeExprKind, UnaryOp,
+    Pattern, PatternKind, Program, Stmt, StmtKind, StructDecl, TypeExpr, TypeExprKind, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -59,12 +59,32 @@ struct PendingInstance {
     bindings: HashMap<String, MirType>,
 }
 
+#[derive(Debug, Clone)]
+struct GenericMethodTemplate {
+    target: String,
+    impl_params: Vec<String>,
+    name: String,
+    decl: FunctionDecl,
+    sig: FnSig,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedMethod {
+    params: Vec<MirType>,
+    ret: MirType,
+    instance: Option<PendingInstance>,
+}
+
 #[derive(Debug, Default)]
 struct Signatures {
     functions: HashMap<String, FnSig>,
     methods: Vec<MethodSig>,
+    generic_methods: Vec<GenericMethodTemplate>,
     structs: Vec<StructDef>,
     enums: Vec<EnumDef>,
+    generic_structs: Vec<StructDecl>,
+    struct_instances: RefCell<HashMap<String, (String, Vec<MirType>)>>,
+    instantiated_structs: RefCell<Vec<StructDef>>,
     generic_functions: Vec<FunctionDecl>,
     pending: RefCell<Vec<PendingInstance>>,
     queued: RefCell<HashSet<String>>,
@@ -79,6 +99,10 @@ impl Signatures {
         for item in &program.items {
             match &item.kind {
                 ItemKind::Struct(decl) => {
+                    if !decl.type_params.is_empty() {
+                        signatures.generic_structs.push(decl.clone());
+                        continue;
+                    }
                     let params = type_param_names(&decl.type_params);
                     let fields = decl
                         .fields
@@ -147,12 +171,40 @@ impl Signatures {
                     let Some(target) = type_expr_name(&decl.target_type) else {
                         continue;
                     };
-                    for method in &decl.methods {
-                        signatures.methods.push(MethodSig {
-                            target: target.clone(),
-                            name: method.name.name.clone(),
-                            sig: function_signature(method),
-                        });
+                    if signatures
+                        .generic_structs
+                        .iter()
+                        .any(|decl| decl.name.name == target)
+                    {
+                        let mut impl_params = type_param_names(&decl.type_params);
+                        if let TypeExprKind::Generic { args, .. } = &decl.target_type.kind {
+                            for arg in args {
+                                if let TypeExprKind::Named(name) = &arg.kind {
+                                    if !is_builtin_type_name(&name.name)
+                                        && !impl_params.contains(&name.name)
+                                    {
+                                        impl_params.push(name.name.clone());
+                                    }
+                                }
+                            }
+                        }
+                        for method in &decl.methods {
+                            signatures.generic_methods.push(GenericMethodTemplate {
+                                target: target.clone(),
+                                impl_params: impl_params.clone(),
+                                name: method.name.name.clone(),
+                                decl: method.clone(),
+                                sig: function_signature(method),
+                            });
+                        }
+                    } else {
+                        for method in &decl.methods {
+                            signatures.methods.push(MethodSig {
+                                target: target.clone(),
+                                name: method.name.name.clone(),
+                                sig: function_signature(method),
+                            });
+                        }
                     }
                 }
                 ItemKind::ExternBlock(block) => {
@@ -190,9 +242,124 @@ impl Signatures {
     }
 
     fn resolve_type_bound(&self, ty: &TypeExpr, bindings: &HashMap<String, MirType>) -> MirType {
-        let mut resolved = resolve_type_expr_bound(ty, bindings);
+        let mut resolved = self.resolve_type_expr_bound(ty, bindings);
         self.normalize_named_type(&mut resolved);
         resolved
+    }
+
+    fn resolve_type_expr_bound(
+        &self,
+        ty: &TypeExpr,
+        bindings: &HashMap<String, MirType>,
+    ) -> MirType {
+        match &ty.kind {
+            TypeExprKind::Named(name) => bindings
+                .get(&name.name)
+                .cloned()
+                .unwrap_or_else(|| mir_type_from_name(&name.name)),
+            TypeExprKind::Generic { name, args } => {
+                if let Some(bound) = bindings.get(&name.name) {
+                    return bound.clone();
+                }
+                match name.name.as_str() {
+                    "Ptr" | "MutPtr" => {
+                        MirType::Ptr {
+                            inner: Box::new(args.first().map_or(MirType::Unknown, |ty| {
+                                self.resolve_type_bound(ty, bindings)
+                            })),
+                            mutable: name.name == "MutPtr",
+                        }
+                    }
+                    "Option" => MirType::Optional(Box::new(
+                        args.first()
+                            .map_or(MirType::Unknown, |ty| self.resolve_type_bound(ty, bindings)),
+                    )),
+                    other
+                        if self
+                            .generic_structs
+                            .iter()
+                            .any(|decl| decl.name.name == other) =>
+                    {
+                        let resolved_args = args
+                            .iter()
+                            .map(|arg| self.resolve_type_bound(arg, bindings))
+                            .collect::<Vec<_>>();
+                        MirType::Struct(self.instantiate_struct(other, &resolved_args))
+                    }
+                    other => MirType::Struct(other.to_string()),
+                }
+            }
+            TypeExprKind::Pointer { inner, is_mutable }
+            | TypeExprKind::Reference { inner, is_mutable } => MirType::Ptr {
+                inner: Box::new(self.resolve_type_bound(inner, bindings)),
+                mutable: *is_mutable,
+            },
+            TypeExprKind::Optional(inner) => {
+                MirType::Optional(Box::new(self.resolve_type_bound(inner, bindings)))
+            }
+            TypeExprKind::Array { element, size } => MirType::Array {
+                element: Box::new(self.resolve_type_bound(element, bindings)),
+                size: *size,
+            },
+            TypeExprKind::Tuple(items) if items.is_empty() => MirType::Unit,
+            TypeExprKind::Tuple(items) => MirType::Tuple(
+                items
+                    .iter()
+                    .map(|item| self.resolve_type_bound(item, bindings))
+                    .collect(),
+            ),
+            TypeExprKind::Function { .. } => MirType::Unknown,
+            TypeExprKind::Unit => MirType::Unit,
+        }
+    }
+
+    fn instantiate_struct(&self, name: &str, args: &[MirType]) -> String {
+        let tokens = args.iter().map(token_of_type).collect::<Vec<_>>().join("$");
+        let mangled = format!("{name}${tokens}");
+        if self.struct_instances.borrow().contains_key(&mangled) {
+            return mangled;
+        }
+        let Some(decl) = self
+            .generic_structs
+            .iter()
+            .find(|decl| decl.name.name == name)
+            .cloned()
+        else {
+            return mangled;
+        };
+        self.struct_instances
+            .borrow_mut()
+            .insert(mangled.clone(), (name.to_string(), args.to_vec()));
+        let params = type_param_names(&decl.type_params);
+        let bindings: HashMap<String, MirType> =
+            params.into_iter().zip(args.iter().cloned()).collect();
+        let fields = decl
+            .fields
+            .iter()
+            .map(|field| Field {
+                name: field.name.name.clone(),
+                ty: self.resolve_type_bound(&field.ty, &bindings),
+            })
+            .collect();
+        self.instantiated_structs.borrow_mut().push(StructDef {
+            name: mangled.clone(),
+            fields,
+        });
+        mangled
+    }
+
+    fn struct_def(&self, name: &str) -> Option<StructDef> {
+        self.structs
+            .iter()
+            .find(|item| item.name == name)
+            .cloned()
+            .or_else(|| {
+                self.instantiated_structs
+                    .borrow()
+                    .iter()
+                    .find(|item| item.name == name)
+                    .cloned()
+            })
     }
 
     fn normalize_named_type(&self, ty: &mut MirType) {
@@ -255,7 +422,21 @@ impl Signatures {
     }
 
     fn function_return(&self, name: &str) -> Option<MirType> {
-        self.functions.get(name).map(|sig| sig.ret.clone())
+        let sig = self.functions.get(name)?;
+        let bindings = HashMap::new();
+        Some(
+            sig.raw_ret
+                .as_ref()
+                .map_or(MirType::Unit, |ty| self.resolve_type_bound(ty, &bindings)),
+        )
+    }
+
+    fn queue_pending(&self, instance: PendingInstance) {
+        let mut queued = self.queued.borrow_mut();
+        if queued.insert(instance.name.clone()) {
+            drop(queued);
+            self.pending.borrow_mut().push(instance);
+        }
     }
 
     /// Queues a monomorphised copy of a generic function and returns its
@@ -276,20 +457,16 @@ impl Signatures {
             resolved.insert(param.clone(), ty.clone());
         }
         let mangled = mangle_generic(name, sig, &resolved);
-        let mut queued = self.queued.borrow_mut();
-        if queued.insert(mangled.clone()) {
-            let decl = self
-                .generic_functions
-                .iter()
-                .find(|decl| decl.name.name == name)?
-                .clone();
-            drop(queued);
-            self.pending.borrow_mut().push(PendingInstance {
-                name: mangled.clone(),
-                decl,
-                bindings: resolved,
-            });
-        }
+        let decl = self
+            .generic_functions
+            .iter()
+            .find(|decl| decl.name.name == name)?
+            .clone();
+        self.queue_pending(PendingInstance {
+            name: mangled.clone(),
+            decl,
+            bindings: resolved,
+        });
         Some(mangled)
     }
 
@@ -306,37 +483,95 @@ impl Signatures {
         self.functions.get(name)
     }
 
-    fn method_signature(&self, receiver: &MirType, name: &str) -> Option<&FnSig> {
-        if let Some(target) = type_name_of_mir(receiver) {
-            if let Some(method) = self
-                .methods
-                .iter()
-                .find(|method| method.target == target && method.name == name)
-            {
-                return Some(&method.sig);
+    fn resolve_method(&self, receiver: &MirType, name: &str) -> Option<ResolvedMethod> {
+        let receiver_name = type_name_of_mir(receiver)?;
+        let (base, args) = self
+            .struct_instances
+            .borrow()
+            .get(receiver_name)
+            .cloned()
+            .unwrap_or_else(|| (receiver_name.to_string(), Vec::new()));
+
+        if let Some(template) = self
+            .generic_methods
+            .iter()
+            .find(|method| method.target == base && method.name == name)
+        {
+            let mut bindings = HashMap::new();
+            for (param, arg) in template.impl_params.iter().zip(args.iter()) {
+                bindings.insert(param.clone(), arg.clone());
             }
+            if template
+                .impl_params
+                .iter()
+                .any(|param| matches!(bindings.get(param), None | Some(MirType::Unknown)))
+            {
+                return None;
+            }
+            let params = template
+                .sig
+                .raw_params
+                .iter()
+                .map(|ty| self.resolve_type_bound(ty, &bindings))
+                .collect();
+            let ret = template
+                .sig
+                .raw_ret
+                .as_ref()
+                .map_or(MirType::Unit, |ty| self.resolve_type_bound(ty, &bindings));
+            let instance = PendingInstance {
+                name: format!("{receiver_name}.{name}"),
+                decl: template.decl.clone(),
+                bindings,
+            };
+            return Some(ResolvedMethod {
+                params,
+                ret,
+                instance: Some(instance),
+            });
         }
 
-        let mut matches = self.methods.iter().filter(|method| method.name == name);
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            None
+        let sig = if let Some(method) = self
+            .methods
+            .iter()
+            .find(|method| method.target == receiver_name && method.name == name)
+        {
+            &method.sig
         } else {
-            Some(&first.sig)
-        }
+            let mut matches = self.methods.iter().filter(|method| method.name == name);
+            let first = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            &first.sig
+        };
+        let bindings = HashMap::new();
+        let params = sig
+            .raw_params
+            .iter()
+            .map(|ty| self.resolve_type_bound(ty, &bindings))
+            .collect();
+        let ret = sig
+            .raw_ret
+            .as_ref()
+            .map_or(sig.ret.clone(), |ty| self.resolve_type_bound(ty, &bindings));
+        Some(ResolvedMethod {
+            params,
+            ret,
+            instance: None,
+        })
     }
 
     fn method_return(&self, receiver: &MirType, name: &str) -> Option<MirType> {
-        self.method_signature(receiver, name)
-            .map(|sig| sig.ret.clone())
+        self.resolve_method(receiver, name).map(|method| method.ret)
     }
 
     fn field_ty(&self, struct_name: &str, field: &str) -> Option<MirType> {
-        self.structs
-            .iter()
-            .find(|item| item.name == struct_name)
-            .and_then(|item| item.fields.iter().find(|candidate| candidate.name == field))
-            .map(|field| field.ty.clone())
+        self.struct_def(struct_name)?
+            .fields
+            .into_iter()
+            .find(|candidate| candidate.name == field)
+            .map(|field| field.ty)
     }
 
     fn enum_variant(&self, enum_name: &str, variant: &str) -> Option<&VariantDef> {
@@ -492,53 +727,33 @@ fn resolve_type_expr(ty: &TypeExpr, type_params: &[String]) -> MirType {
     }
 }
 
-fn resolve_type_expr_bound(ty: &TypeExpr, bindings: &HashMap<String, MirType>) -> MirType {
-    match &ty.kind {
-        TypeExprKind::Named(name) => bindings
-            .get(&name.name)
-            .cloned()
-            .unwrap_or_else(|| mir_type_from_name(&name.name)),
-        TypeExprKind::Generic { name, args } => {
-            if let Some(bound) = bindings.get(&name.name) {
-                return bound.clone();
-            }
-            match name.name.as_str() {
-                "Ptr" | "MutPtr" => MirType::Ptr {
-                    inner: Box::new(
-                        args.first()
-                            .map_or(MirType::Unknown, |ty| resolve_type_expr_bound(ty, bindings)),
-                    ),
-                    mutable: name.name == "MutPtr",
-                },
-                "Option" => MirType::Optional(Box::new(
-                    args.first()
-                        .map_or(MirType::Unknown, |ty| resolve_type_expr_bound(ty, bindings)),
-                )),
-                other => MirType::Struct(other.to_string()),
-            }
-        }
-        TypeExprKind::Pointer { inner, is_mutable }
-        | TypeExprKind::Reference { inner, is_mutable } => MirType::Ptr {
-            inner: Box::new(resolve_type_expr_bound(inner, bindings)),
-            mutable: *is_mutable,
-        },
-        TypeExprKind::Optional(inner) => {
-            MirType::Optional(Box::new(resolve_type_expr_bound(inner, bindings)))
-        }
-        TypeExprKind::Array { element, size } => MirType::Array {
-            element: Box::new(resolve_type_expr_bound(element, bindings)),
-            size: *size,
-        },
-        TypeExprKind::Tuple(items) if items.is_empty() => MirType::Unit,
-        TypeExprKind::Tuple(items) => MirType::Tuple(
-            items
-                .iter()
-                .map(|item| resolve_type_expr_bound(item, bindings))
-                .collect(),
-        ),
-        TypeExprKind::Function { .. } => MirType::Unknown,
-        TypeExprKind::Unit => MirType::Unit,
-    }
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "isize"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "string"
+            | "str"
+            | "char"
+            | "unit"
+            | "never"
+            | "Ptr"
+            | "MutPtr"
+            | "Option"
+            | "Self"
+    )
 }
 
 fn token_of_type(ty: &MirType) -> String {
@@ -734,6 +949,13 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
                     });
                     continue;
                 };
+                if signatures
+                    .generic_structs
+                    .iter()
+                    .any(|decl| decl.name.name == target)
+                {
+                    continue;
+                }
                 for method in &decl.methods {
                     if method.has_body {
                         let name = format!("{target}.{}", method.name.name);
@@ -819,6 +1041,16 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
         );
         lowerer.lower();
         module.functions.push(lowerer.finish());
+    }
+
+    for definition in signatures.instantiated_structs.borrow().iter() {
+        if !module
+            .structs
+            .iter()
+            .any(|existing| existing.name == definition.name)
+        {
+            module.structs.push(definition.clone());
+        }
     }
 
     if errors.is_empty() {
@@ -2175,7 +2407,13 @@ impl<'a> FunctionLowerer<'a> {
             return (name.to_string(), Vec::new());
         };
         if sig.type_params.is_empty() {
-            return (name.to_string(), sig.params.clone());
+            let bindings = HashMap::new();
+            let params = sig
+                .raw_params
+                .iter()
+                .map(|ty| self.signatures.resolve_type_bound(ty, &bindings))
+                .collect();
+            return (name.to_string(), params);
         }
         let bindings = infer_type_bindings(sig, arg_types, explicit, self.signatures);
         let params = sig
@@ -2272,48 +2510,11 @@ impl<'a> FunctionLowerer<'a> {
             .map(|arg| self.type_of_expr(&arg.value))
             .collect();
 
-        let (callee, expected_params) =
-            if let ExprKind::MemberAccess { object, member } = &target.kind {
-                if let Some(module_path) = self.module_path(object) {
-                    let name = format!("{module_path}.{}", member.name);
-                    let signature = self.signatures.function_signature(&name).cloned();
-                    let (name, params) = self.resolve_call_signature(
-                        expr.span,
-                        &name,
-                        signature.as_ref(),
-                        explicit,
-                        &arg_types,
-                    );
-                    (Callee::Function(name), params)
-                } else {
-                    let receiver_ty = self.type_of_expr(object);
-                    let receiver = self.lower_operand(object, receiver_ty.clone());
-                    let signature = self
-                        .signatures
-                        .method_signature(&receiver_ty, &member.name)
-                        .cloned();
-                    let params = signature
-                        .as_ref()
-                        .map_or_else(Vec::new, |sig| sig.params.iter().skip(1).cloned().collect());
-                    (
-                        Callee::Method {
-                            receiver,
-                            name: member.name.clone(),
-                        },
-                        params,
-                    )
-                }
-            } else {
-                let name = expr_path_parts(target).map_or_else(
-                    || "<unknown>".to_string(),
-                    |parts| {
-                        parts
-                            .iter()
-                            .map(|part| part.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(".")
-                    },
-                );
+        let (callee, expected_params) = if let ExprKind::MemberAccess { object, member } =
+            &target.kind
+        {
+            if let Some(module_path) = self.module_path(object) {
+                let name = format!("{module_path}.{}", member.name);
                 let signature = self.signatures.function_signature(&name).cloned();
                 let (name, params) = self.resolve_call_signature(
                     expr.span,
@@ -2323,7 +2524,46 @@ impl<'a> FunctionLowerer<'a> {
                     &arg_types,
                 );
                 (Callee::Function(name), params)
-            };
+            } else {
+                let receiver_ty = self.type_of_expr(object);
+                let receiver = self.lower_operand(object, receiver_ty.clone());
+                let resolved = self.signatures.resolve_method(&receiver_ty, &member.name);
+                if let Some(instance) = resolved.as_ref().and_then(|method| method.instance.clone())
+                {
+                    self.signatures.queue_pending(instance);
+                }
+                let params = resolved.map_or_else(Vec::new, |method| {
+                    method.params.into_iter().skip(1).collect()
+                });
+                (
+                    Callee::Method {
+                        receiver,
+                        name: member.name.clone(),
+                    },
+                    params,
+                )
+            }
+        } else {
+            let name = expr_path_parts(target).map_or_else(
+                || "<unknown>".to_string(),
+                |parts| {
+                    parts
+                        .iter()
+                        .map(|part| part.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                },
+            );
+            let signature = self.signatures.function_signature(&name).cloned();
+            let (name, params) = self.resolve_call_signature(
+                expr.span,
+                &name,
+                signature.as_ref(),
+                explicit,
+                &arg_types,
+            );
+            (Callee::Function(name), params)
+        };
 
         let mut operands = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
@@ -2410,12 +2650,22 @@ impl<'a> FunctionLowerer<'a> {
         let struct_name = path
             .first()
             .map_or_else(|| path_name.clone(), |part| part.name.clone());
+        let dest_ty = self.type_of_place(&dest);
+        let actual_name = match &dest_ty {
+            MirType::Struct(name)
+                if *name == struct_name || name.starts_with(&format!("{struct_name}$")) =>
+            {
+                name.clone()
+            }
+            _ => match self.struct_literal_type(path, fields) {
+                MirType::Struct(name) => name,
+                _ => struct_name,
+            },
+        };
         let expected_fields = self
             .signatures
-            .structs
-            .iter()
-            .find(|item| item.name == struct_name)
-            .map(|item| item.fields.clone())
+            .struct_def(&actual_name)
+            .map(|item| item.fields)
             .unwrap_or_default();
 
         let mut operands = Vec::new();
@@ -2443,10 +2693,40 @@ impl<'a> FunctionLowerer<'a> {
             expr.span,
             dest,
             Rvalue::Aggregate {
-                kind: AggregateKind::Struct(struct_name),
+                kind: AggregateKind::Struct(actual_name),
                 fields: operands,
             },
         );
+    }
+
+    fn struct_literal_type(&self, path: &[Ident], fields: &[(Ident, Expr)]) -> MirType {
+        let Some(source) = path.first().map(|part| part.name.clone()) else {
+            return MirType::Unknown;
+        };
+        let Some(decl) = self
+            .signatures
+            .generic_structs
+            .iter()
+            .find(|decl| decl.name.name == source)
+        else {
+            return MirType::Struct(source);
+        };
+        let params = type_param_names(&decl.type_params);
+        let mut bindings = HashMap::new();
+        for field in &decl.fields {
+            if let Some((_, value)) = fields.iter().find(|(name, _)| name.name == field.name.name) {
+                let actual = self.type_of_expr(value);
+                bind_type_from_expr(&field.ty, &actual, &params, &mut bindings);
+            }
+        }
+        let mut args = Vec::with_capacity(params.len());
+        for param in &params {
+            match bindings.get(param) {
+                Some(ty) if !matches!(ty, MirType::Unknown) => args.push(ty.clone()),
+                _ => return MirType::Struct(source),
+            }
+        }
+        MirType::Struct(self.signatures.instantiate_struct(&source, &args))
     }
 
     fn lower_operand(&mut self, expr: &Expr, expected: MirType) -> Operand {
@@ -2658,12 +2938,11 @@ impl<'a> FunctionLowerer<'a> {
             ExprKind::Tuple(items) => {
                 MirType::Tuple(items.iter().map(|item| self.type_of_expr(item)).collect())
             }
-            ExprKind::StructLiteral { path, .. } => {
+            ExprKind::StructLiteral { path, fields } => {
                 if path.len() >= 2 {
                     MirType::Enum(path[0].name.clone())
                 } else {
-                    path.first()
-                        .map_or(MirType::Unknown, |part| MirType::Struct(part.name.clone()))
+                    self.struct_literal_type(path, fields)
                 }
             }
             ExprKind::Block(block) | ExprKind::RawBlock(block) => self.type_of_block(block),
