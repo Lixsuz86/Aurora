@@ -511,6 +511,41 @@ fn check_rvalue(
             }
             MirType::i64()
         }
+        Rvalue::WrapProtocol {
+            operand, protocol, ..
+        } => {
+            let found = check_operand(function, module, operand, block, errors);
+            if matches!(found, MirType::Protocol(_)) {
+                errors.push(MirError {
+                    function: Some(function.name.clone()),
+                    block: Some(block),
+                    message: format!("cannot wrap protocol `{found}` into `{protocol}`"),
+                });
+            }
+            MirType::Protocol(protocol.clone())
+        }
+        Rvalue::ProtocolTag(operand) => {
+            let found = check_operand(function, module, operand, block, errors);
+            if !matches!(found, MirType::Protocol(_) | MirType::Unknown) {
+                errors.push(MirError {
+                    function: Some(function.name.clone()),
+                    block: Some(block),
+                    message: format!("protocol tag requires a protocol value, found `{found}`"),
+                });
+            }
+            MirType::i64()
+        }
+        Rvalue::UnwrapProtocol { operand, target } => {
+            let found = check_operand(function, module, operand, block, errors);
+            if !matches!(found, MirType::Protocol(_) | MirType::Unknown) {
+                errors.push(MirError {
+                    function: Some(function.name.clone()),
+                    block: Some(block),
+                    message: format!("protocol unwrap requires a protocol value, found `{found}`"),
+                });
+            }
+            target.clone()
+        }
         Rvalue::SizeOf(_) | Rvalue::AlignOf(_) => MirType::Int {
             signed: false,
             bits: 64,

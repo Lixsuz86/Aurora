@@ -37,6 +37,8 @@ pub enum MirType {
     Struct(String),
     /// Named enum.
     Enum(String),
+    /// Protocol object (type-erased value with a runtime tag).
+    Protocol(String),
     /// The type checker could not determine a precise type.
     Unknown,
 }
@@ -157,7 +159,7 @@ impl fmt::Display for MirType {
                 write!(f, ")")
             }
             Self::Range(inner) => write!(f, "range<{inner}>"),
-            Self::Struct(name) | Self::Enum(name) => write!(f, "{name}"),
+            Self::Struct(name) | Self::Enum(name) | Self::Protocol(name) => write!(f, "{name}"),
             Self::Unknown => write!(f, "?"),
         }
     }

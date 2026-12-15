@@ -12,8 +12,9 @@ use crate::mir::{
 };
 use crate::types::{mir_type_from_name, MirType};
 use aurora_ast::{
-    AssignOp, BinaryOp, Block, CallArg, Expr, ExprKind, FunctionDecl, Ident, ItemKind, Literal,
-    Pattern, PatternKind, Program, Stmt, StmtKind, StructDecl, TypeExpr, TypeExprKind, UnaryOp,
+    AssignOp, BinaryOp, Block, CallArg, EnumDecl, EnumVariantKind, Expr, ExprKind, FunctionDecl,
+    Ident, ItemKind, Literal, Pattern, PatternKind, Program, Stmt, StmtKind, StructDecl, TypeExpr,
+    TypeExprKind, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +51,14 @@ struct MethodSig {
     target: String,
     name: String,
     sig: FnSig,
+    bindings: HashMap<String, MirType>,
+}
+
+#[derive(Debug, Clone)]
+struct DefaultMethodInstance {
+    name: String,
+    decl: FunctionDecl,
+    bindings: HashMap<String, MirType>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,8 +92,14 @@ struct Signatures {
     structs: Vec<StructDef>,
     enums: Vec<EnumDef>,
     generic_structs: Vec<StructDecl>,
+    generic_enums: Vec<EnumDecl>,
     struct_instances: RefCell<HashMap<String, (String, Vec<MirType>)>>,
     instantiated_structs: RefCell<Vec<StructDef>>,
+    enum_instances: RefCell<HashMap<String, (String, Vec<MirType>)>>,
+    instantiated_enums: RefCell<Vec<EnumDef>>,
+    traits: HashMap<String, aurora_ast::TraitDecl>,
+    implementors: Vec<(String, String)>,
+    default_instances: Vec<DefaultMethodInstance>,
     generic_functions: Vec<FunctionDecl>,
     pending: RefCell<Vec<PendingInstance>>,
     queued: RefCell<HashSet<String>>,
@@ -119,35 +134,11 @@ impl Signatures {
                 }
                 ItemKind::Enum(decl) => {
                     let params = type_param_names(&decl.type_params);
-                    let variants = decl
-                        .variants
-                        .iter()
-                        .map(|variant| {
-                            use aurora_ast::EnumVariantKind;
-                            let kind = match &variant.kind {
-                                EnumVariantKind::Unit => VariantKind::Unit,
-                                EnumVariantKind::Tuple(types) => VariantKind::Tuple(
-                                    types
-                                        .iter()
-                                        .map(|ty| resolve_type_expr(ty, &params))
-                                        .collect(),
-                                ),
-                                EnumVariantKind::Struct(fields) => VariantKind::Struct(
-                                    fields
-                                        .iter()
-                                        .map(|field| Field {
-                                            name: field.name.name.clone(),
-                                            ty: resolve_type_expr(&field.ty, &params),
-                                        })
-                                        .collect(),
-                                ),
-                            };
-                            VariantDef {
-                                name: variant.name.name.clone(),
-                                kind,
-                            }
-                        })
-                        .collect();
+                    let variants = enum_variants_with(decl, &|ty| resolve_type_expr(ty, &params));
+                    if !decl.type_params.is_empty() {
+                        signatures.generic_enums.push(decl.clone());
+                        continue;
+                    }
                     signatures.enums.push(EnumDef {
                         name: decl.name.name.clone(),
                         variants,
@@ -203,9 +194,15 @@ impl Signatures {
                                 target: target.clone(),
                                 name: method.name.name.clone(),
                                 sig: function_signature(method),
+                                bindings: HashMap::new(),
                             });
                         }
                     }
+                }
+                ItemKind::Trait(decl) => {
+                    signatures
+                        .traits
+                        .insert(decl.name.name.clone(), decl.clone());
                 }
                 ItemKind::ExternBlock(block) => {
                     for function in &block.functions {
@@ -236,6 +233,68 @@ impl Signatures {
             }
         }
 
+        for item in &program.items {
+            let ItemKind::Impl(decl) = &item.kind else {
+                continue;
+            };
+            let Some(trait_ident) = &decl.trait_name else {
+                continue;
+            };
+            let Some(target) = type_expr_name(&decl.target_type) else {
+                continue;
+            };
+            if matches!(decl.target_type.kind, TypeExprKind::Generic { .. }) {
+                continue;
+            }
+            let trait_name = trait_ident.name.clone();
+            let Some(trait_decl) = signatures.traits.get(&trait_name).cloned() else {
+                continue;
+            };
+            if !signatures
+                .implementors
+                .iter()
+                .any(|(existing_trait, existing_target)| {
+                    existing_trait == &trait_name && existing_target == &target
+                })
+            {
+                signatures.implementors.push((trait_name, target.clone()));
+            }
+            let target_ty = if signatures
+                .enums
+                .iter()
+                .any(|definition| definition.name == target)
+            {
+                MirType::Enum(target.clone())
+            } else {
+                MirType::Struct(target.clone())
+            };
+            for method in &trait_decl.methods {
+                if !method.has_body {
+                    continue;
+                }
+                if decl
+                    .methods
+                    .iter()
+                    .any(|explicit| explicit.name.name == method.name.name)
+                {
+                    continue;
+                }
+                let mut bindings = HashMap::new();
+                bindings.insert("Self".to_string(), target_ty.clone());
+                signatures.methods.push(MethodSig {
+                    target: target.clone(),
+                    name: method.name.name.clone(),
+                    sig: function_signature(method),
+                    bindings: bindings.clone(),
+                });
+                signatures.default_instances.push(DefaultMethodInstance {
+                    name: format!("{target}.{}", method.name.name),
+                    decl: method.clone(),
+                    bindings,
+                });
+            }
+        }
+
         signatures.normalize_named_types();
 
         signatures
@@ -253,10 +312,13 @@ impl Signatures {
         bindings: &HashMap<String, MirType>,
     ) -> MirType {
         match &ty.kind {
-            TypeExprKind::Named(name) => bindings
-                .get(&name.name)
-                .cloned()
-                .unwrap_or_else(|| mir_type_from_name(&name.name)),
+            TypeExprKind::Named(name) => bindings.get(&name.name).cloned().unwrap_or_else(|| {
+                if self.traits.contains_key(&name.name) {
+                    MirType::Protocol(name.name.clone())
+                } else {
+                    mir_type_from_name(&name.name)
+                }
+            }),
             TypeExprKind::Generic { name, args } => {
                 if let Some(bound) = bindings.get(&name.name) {
                     return bound.clone();
@@ -285,6 +347,18 @@ impl Signatures {
                             .map(|arg| self.resolve_type_bound(arg, bindings))
                             .collect::<Vec<_>>();
                         MirType::Struct(self.instantiate_struct(other, &resolved_args))
+                    }
+                    other
+                        if self
+                            .generic_enums
+                            .iter()
+                            .any(|decl| decl.name.name == other) =>
+                    {
+                        let resolved_args = args
+                            .iter()
+                            .map(|arg| self.resolve_type_bound(arg, bindings))
+                            .collect::<Vec<_>>();
+                        MirType::Enum(self.instantiate_enum(other, &resolved_args))
                     }
                     other => MirType::Struct(other.to_string()),
                 }
@@ -365,9 +439,12 @@ impl Signatures {
     fn normalize_named_type(&self, ty: &mut MirType) {
         match ty {
             MirType::Struct(name) => {
-                if self.enums.iter().any(|item| &item.name == name) {
+                if self.enum_def(name).is_some() {
                     let name = name.clone();
                     *ty = MirType::Enum(name);
+                } else if self.traits.contains_key(name) {
+                    let name = name.clone();
+                    *ty = MirType::Protocol(name);
                 }
             }
             MirType::Ptr { inner, .. } | MirType::Optional(inner) | MirType::Range(inner) => {
@@ -385,21 +462,22 @@ impl Signatures {
 
     fn normalize_named_types(&mut self) {
         let enum_names: Vec<String> = self.enums.iter().map(|item| item.name.clone()).collect();
+        let protocols: Vec<String> = self.traits.keys().cloned().collect();
         for signature in self.functions.values_mut() {
             for ty in &mut signature.params {
-                normalize_named_type_free(ty, &enum_names);
+                normalize_named_type_free(ty, &enum_names, &protocols);
             }
-            normalize_named_type_free(&mut signature.ret, &enum_names);
+            normalize_named_type_free(&mut signature.ret, &enum_names, &protocols);
         }
         for method in &mut self.methods {
             for ty in &mut method.sig.params {
-                normalize_named_type_free(ty, &enum_names);
+                normalize_named_type_free(ty, &enum_names, &protocols);
             }
-            normalize_named_type_free(&mut method.sig.ret, &enum_names);
+            normalize_named_type_free(&mut method.sig.ret, &enum_names, &protocols);
         }
         for definition in &mut self.structs {
             for field in &mut definition.fields {
-                normalize_named_type_free(&mut field.ty, &enum_names);
+                normalize_named_type_free(&mut field.ty, &enum_names, &protocols);
             }
         }
         for definition in &mut self.enums {
@@ -408,12 +486,12 @@ impl Signatures {
                     VariantKind::Unit => {}
                     VariantKind::Tuple(types) => {
                         for ty in types {
-                            normalize_named_type_free(ty, &enum_names);
+                            normalize_named_type_free(ty, &enum_names, &protocols);
                         }
                     }
                     VariantKind::Struct(fields) => {
                         for field in fields {
-                            normalize_named_type_free(&mut field.ty, &enum_names);
+                            normalize_named_type_free(&mut field.ty, &enum_names, &protocols);
                         }
                     }
                 }
@@ -531,21 +609,20 @@ impl Signatures {
             });
         }
 
-        let sig = if let Some(method) = self
+        let (sig, bindings) = if let Some(method) = self
             .methods
             .iter()
             .find(|method| method.target == receiver_name && method.name == name)
         {
-            &method.sig
+            (&method.sig, method.bindings.clone())
         } else {
             let mut matches = self.methods.iter().filter(|method| method.name == name);
             let first = matches.next()?;
             if matches.next().is_some() {
                 return None;
             }
-            &first.sig
+            (&first.sig, first.bindings.clone())
         };
-        let bindings = HashMap::new();
         let params = sig
             .raw_params
             .iter()
@@ -562,6 +639,49 @@ impl Signatures {
         })
     }
 
+    fn protocol_signature(&self, protocol: &str, name: &str) -> Option<(Vec<MirType>, MirType)> {
+        let trait_decl = self.traits.get(protocol)?;
+        let method = trait_decl
+            .methods
+            .iter()
+            .find(|method| method.name.name == name)?;
+        let mut bindings = HashMap::new();
+        bindings.insert("Self".to_string(), MirType::Protocol(protocol.to_string()));
+        let params = method
+            .params
+            .iter()
+            .map(|param| self.resolve_type_bound(&param.type_annotation, &bindings))
+            .collect();
+        let ret = method
+            .return_type
+            .as_ref()
+            .map_or(MirType::Unit, |ty| self.resolve_type_bound(ty, &bindings));
+        Some((params, ret))
+    }
+
+    fn protocol_tag(&self, protocol: &str, source: &MirType) -> Option<i64> {
+        let source_name = type_name_of_mir(source)?;
+        let base = source_name.split('$').next().unwrap_or(source_name);
+        self.implementors
+            .iter()
+            .filter(|(trait_name, _)| trait_name == protocol)
+            .position(|(_, target)| target == source_name || target == base)
+            .and_then(|index| i64::try_from(index).ok())
+    }
+
+    fn protocol_implementors(&self, protocol: &str) -> Vec<MirType> {
+        self.implementors
+            .iter()
+            .filter(|(trait_name, _)| trait_name == protocol)
+            .map(|(_, target)| {
+                if self.enums.iter().any(|item| &item.name == target) {
+                    MirType::Enum(target.clone())
+                } else {
+                    MirType::Struct(target.clone())
+                }
+            })
+            .collect()
+    }
     fn method_return(&self, receiver: &MirType, name: &str) -> Option<MirType> {
         self.resolve_method(receiver, name).map(|method| method.ret)
     }
@@ -574,17 +694,119 @@ impl Signatures {
             .map(|field| field.ty)
     }
 
-    fn enum_variant(&self, enum_name: &str, variant: &str) -> Option<&VariantDef> {
+    fn instantiate_enum(&self, name: &str, args: &[MirType]) -> String {
+        let tokens = args.iter().map(token_of_type).collect::<Vec<_>>().join("$");
+        let mangled = format!("{name}${tokens}");
+        if self.enum_instances.borrow().contains_key(&mangled) {
+            return mangled;
+        }
+        let Some(decl) = self
+            .generic_enums
+            .iter()
+            .find(|decl| decl.name.name == name)
+            .cloned()
+        else {
+            return mangled;
+        };
+        self.enum_instances
+            .borrow_mut()
+            .insert(mangled.clone(), (name.to_string(), args.to_vec()));
+        let params = type_param_names(&decl.type_params);
+        let bindings: HashMap<String, MirType> =
+            params.into_iter().zip(args.iter().cloned()).collect();
+        let variants = enum_variants_with(&decl, &|ty| self.resolve_type_bound(ty, &bindings));
+        self.instantiated_enums.borrow_mut().push(EnumDef {
+            name: mangled.clone(),
+            variants,
+        });
+        mangled
+    }
+
+    fn enum_def(&self, name: &str) -> Option<EnumDef> {
         self.enums
             .iter()
-            .find(|item| item.name == enum_name)?
-            .variant(variant)
+            .find(|item| item.name == name)
+            .cloned()
+            .or_else(|| {
+                self.instantiated_enums
+                    .borrow()
+                    .iter()
+                    .find(|item| item.name == name)
+                    .cloned()
+            })
+    }
+
+    /// True when `actual` is the concrete (possibly mangled) enum name for
+    /// the source-level enum `base`.
+    fn enum_matches_base(&self, actual: &str, base: &str) -> bool {
+        if actual == base {
+            return !self.generic_enums.iter().any(|decl| decl.name.name == base);
+        }
+        self.enum_instances
+            .borrow()
+            .get(actual)
+            .is_some_and(|(name, _)| name == base)
+            || actual
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with('$'))
+    }
+
+    /// Infers and instantiates a generic enum from variant field types.
+    fn infer_enum_instance(
+        &self,
+        base: &str,
+        variant: &str,
+        actuals: &[(Option<&str>, MirType)],
+    ) -> Option<String> {
+        let decl = self
+            .generic_enums
+            .iter()
+            .find(|decl| decl.name.name == base)?;
+        let ast_variant = decl
+            .variants
+            .iter()
+            .find(|candidate| candidate.name.name == variant)?;
+        let params = type_param_names(&decl.type_params);
+        let mut bindings = HashMap::new();
+        match &ast_variant.kind {
+            EnumVariantKind::Unit => {}
+            EnumVariantKind::Tuple(types) => {
+                let positional = actuals
+                    .iter()
+                    .filter(|(name, _)| name.is_none())
+                    .collect::<Vec<_>>();
+                for (field_ty, (_, actual)) in types.iter().zip(positional) {
+                    bind_type_from_expr(field_ty, actual, &params, &mut bindings);
+                }
+            }
+            EnumVariantKind::Struct(fields) => {
+                for (index, field) in fields.iter().enumerate() {
+                    let actual = actuals
+                        .iter()
+                        .find(|(name, _)| *name == Some(field.name.name.as_str()))
+                        .or_else(|| actuals.iter().filter(|(name, _)| name.is_none()).nth(index));
+                    if let Some((_, actual)) = actual {
+                        bind_type_from_expr(&field.ty, actual, &params, &mut bindings);
+                    }
+                }
+            }
+        }
+        let mut args = Vec::with_capacity(params.len());
+        for param in &params {
+            match bindings.get(param) {
+                Some(ty) if !matches!(ty, MirType::Unknown) => args.push(ty.clone()),
+                _ => return None,
+            }
+        }
+        Some(self.instantiate_enum(base, &args))
+    }
+
+    fn enum_variant(&self, enum_name: &str, variant: &str) -> Option<VariantDef> {
+        self.enum_def(enum_name)?.variant(variant).cloned()
     }
 
     fn enum_variant_index(&self, enum_name: &str, variant: &str) -> Option<usize> {
-        self.enums
-            .iter()
-            .find(|item| item.name == enum_name)?
+        self.enum_def(enum_name)?
             .variants
             .iter()
             .position(|item| item.name == variant)
@@ -671,6 +893,33 @@ fn function_signature(decl: &FunctionDecl) -> FnSig {
             .collect(),
         raw_ret: decl.return_type.clone(),
     }
+}
+
+fn enum_variants_with(decl: &EnumDecl, resolve: &impl Fn(&TypeExpr) -> MirType) -> Vec<VariantDef> {
+    decl.variants
+        .iter()
+        .map(|variant| {
+            let kind = match &variant.kind {
+                EnumVariantKind::Unit => VariantKind::Unit,
+                EnumVariantKind::Tuple(types) => {
+                    VariantKind::Tuple(types.iter().map(resolve).collect())
+                }
+                EnumVariantKind::Struct(fields) => VariantKind::Struct(
+                    fields
+                        .iter()
+                        .map(|field| Field {
+                            name: field.name.name.clone(),
+                            ty: resolve(&field.ty),
+                        })
+                        .collect(),
+                ),
+            };
+            VariantDef {
+                name: variant.name.name.clone(),
+                kind,
+            }
+        })
+        .collect()
 }
 
 fn resolve_type_expr(ty: &TypeExpr, type_params: &[String]) -> MirType {
@@ -784,7 +1033,7 @@ fn token_of_type(ty: &MirType) -> String {
             format!("tuple_{parts}")
         }
         MirType::Range(inner) => format!("range_{}", token_of_type(inner)),
-        MirType::Struct(name) | MirType::Enum(name) => name
+        MirType::Struct(name) | MirType::Enum(name) | MirType::Protocol(name) => name
             .chars()
             .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
             .collect(),
@@ -877,21 +1126,24 @@ fn infer_type_bindings(
     bindings
 }
 
-fn normalize_named_type_free(ty: &mut MirType, enums: &[String]) {
+fn normalize_named_type_free(ty: &mut MirType, enums: &[String], protocols: &[String]) {
     match ty {
         MirType::Struct(name) => {
             if enums.iter().any(|item| item == name) {
                 let name = name.clone();
                 *ty = MirType::Enum(name);
+            } else if protocols.iter().any(|item| item == name) {
+                let name = name.clone();
+                *ty = MirType::Protocol(name);
             }
         }
         MirType::Ptr { inner, .. } | MirType::Optional(inner) | MirType::Range(inner) => {
-            normalize_named_type_free(inner, enums);
+            normalize_named_type_free(inner, enums, protocols);
         }
-        MirType::Array { element, .. } => normalize_named_type_free(element, enums),
+        MirType::Array { element, .. } => normalize_named_type_free(element, enums, protocols),
         MirType::Tuple(items) => {
             for item in items {
-                normalize_named_type_free(item, enums);
+                normalize_named_type_free(item, enums, protocols);
             }
         }
         _ => {}
@@ -969,20 +1221,6 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
                     }
                 }
             }
-            ItemKind::Trait(decl) => {
-                for method in &decl.methods {
-                    if method.has_body {
-                        let name = format!("{}.{}", decl.name.name, method.name.name);
-                        module.functions.push(lower_function(
-                            &name,
-                            method,
-                            &signatures,
-                            false,
-                            &mut errors,
-                        ));
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -1027,6 +1265,19 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
         }
     }
 
+    for instance in &signatures.default_instances {
+        let mut lowerer = FunctionLowerer::new_with_bindings(
+            &instance.name,
+            &instance.decl,
+            &signatures,
+            false,
+            &mut errors,
+            instance.bindings.clone(),
+        );
+        lowerer.lower();
+        module.functions.push(lowerer.finish());
+    }
+
     while let Some(instance) = signatures.take_pending() {
         if !instance.decl.has_body {
             continue;
@@ -1050,6 +1301,16 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
             .any(|existing| existing.name == definition.name)
         {
             module.structs.push(definition.clone());
+        }
+    }
+
+    for definition in signatures.instantiated_enums.borrow().iter() {
+        if !module
+            .enums
+            .iter()
+            .any(|existing| existing.name == definition.name)
+        {
+            module.enums.push(definition.clone());
         }
     }
 
@@ -1379,6 +1640,38 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, dest: Place) {
+        let dest_ty = self.type_of_place(&dest);
+        if let MirType::Protocol(protocol) = dest_ty {
+            let source_ty = self.type_of_expr(expr);
+            if !matches!(
+                source_ty,
+                MirType::Protocol(_) | MirType::Unknown | MirType::Unit | MirType::Never
+            ) {
+                if let Some(tag) = self.signatures.protocol_tag(&protocol, &source_ty) {
+                    let value = self.temp("protocol_value", source_ty);
+                    self.lower_expr_raw(expr, value.clone());
+                    self.assign(
+                        expr.span,
+                        dest,
+                        Rvalue::WrapProtocol {
+                            operand: Operand::Copy(value),
+                            protocol,
+                            tag,
+                        },
+                    );
+                    return;
+                }
+                self.error(
+                    expr.span,
+                    format!("type `{source_ty}` does not implement protocol `{protocol}`"),
+                );
+                return;
+            }
+        }
+        self.lower_expr_raw(expr, dest);
+    }
+
+    fn lower_expr_raw(&mut self, expr: &Expr, dest: Place) {
         match &expr.kind {
             ExprKind::Literal(literal) => {
                 self.assign_use(
@@ -1395,7 +1688,10 @@ impl<'a> FunctionLowerer<'a> {
                 }
             }
             ExprKind::Path(path) => {
-                if let Some((enum_name, variant)) = self.enum_variant_path(path) {
+                let dest_ty = self.type_of_place(&dest);
+                if let Some((enum_name, variant)) =
+                    self.resolve_enum_variant_path(path, Some(&dest_ty), None)
+                {
                     let shape = self
                         .signatures
                         .enum_variant(&enum_name, &variant)
@@ -2028,14 +2324,20 @@ impl<'a> FunctionLowerer<'a> {
                 Operand::Const(constant_from_literal(literal)),
             )),
             PatternKind::Path(path) => {
-                let Some((enum_name, variant)) = self.enum_variant_path(path) else {
+                let path_ty = self.type_of_place(place);
+                let Some((enum_name, variant)) =
+                    self.resolve_enum_variant_path(path, Some(&path_ty), None)
+                else {
                     self.error(pattern.span, "unsupported match pattern");
                     return None;
                 };
                 self.lower_tag_test(span, place, &enum_name, &variant)
             }
             PatternKind::EnumTuple { path, patterns } => {
-                let Some((enum_name, variant)) = self.enum_variant_path(path) else {
+                let path_ty = self.type_of_place(place);
+                let Some((enum_name, variant)) =
+                    self.resolve_enum_variant_path(path, Some(&path_ty), None)
+                else {
                     self.error(pattern.span, "unsupported enum pattern");
                     return None;
                 };
@@ -2059,7 +2361,10 @@ impl<'a> FunctionLowerer<'a> {
                 test
             }
             PatternKind::EnumStruct { path, fields } => {
-                let Some((enum_name, variant)) = self.enum_variant_path(path) else {
+                let path_ty = self.type_of_place(place);
+                let Some((enum_name, variant)) =
+                    self.resolve_enum_variant_path(path, Some(&path_ty), None)
+                else {
                     self.error(pattern.span, "unsupported enum pattern");
                     return None;
                 };
@@ -2164,7 +2469,9 @@ impl<'a> FunctionLowerer<'a> {
                 self.assign_use(span, Place::local(local), Operand::Copy(place.clone()));
             }
             PatternKind::EnumTuple { path, patterns } => {
-                let Some((_, variant)) = self.enum_variant_path(path) else {
+                let path_ty = self.type_of_place(place);
+                let Some((_, variant)) = self.resolve_enum_variant_path(path, Some(&path_ty), None)
+                else {
                     return;
                 };
                 for (index, subpattern) in patterns.iter().enumerate() {
@@ -2178,7 +2485,9 @@ impl<'a> FunctionLowerer<'a> {
                 }
             }
             PatternKind::EnumStruct { path, fields } => {
-                let Some((_, variant)) = self.enum_variant_path(path) else {
+                let path_ty = self.type_of_place(place);
+                let Some((_, variant)) = self.resolve_enum_variant_path(path, Some(&path_ty), None)
+                else {
                     return;
                 };
                 for (name, subpattern) in fields {
@@ -2434,7 +2743,19 @@ impl<'a> FunctionLowerer<'a> {
 
     fn lower_call(&mut self, expr: &Expr, callee: &Expr, args: &[CallArg], dest: Place) {
         if let Some(path) = expr_path_parts(callee) {
-            if let Some((enum_name, variant)) = self.enum_variant_path(&path) {
+            let dest_ty = self.type_of_place(&dest);
+            let actuals = args
+                .iter()
+                .map(|arg| {
+                    (
+                        arg.name.as_ref().map(|name| name.name.as_str()),
+                        self.type_of_expr(&arg.value),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if let Some((enum_name, variant)) =
+                self.resolve_enum_variant_path(&path, Some(&dest_ty), Some(&actuals))
+            {
                 let shape = self
                     .signatures
                     .enum_variant(&enum_name, &variant)
@@ -2527,6 +2848,36 @@ impl<'a> FunctionLowerer<'a> {
             } else {
                 let receiver_ty = self.type_of_expr(object);
                 let receiver = self.lower_operand(object, receiver_ty.clone());
+                if let MirType::Protocol(protocol) = &receiver_ty {
+                    let Some((params, ret)) =
+                        self.signatures.protocol_signature(protocol, &member.name)
+                    else {
+                        self.error(
+                            expr.span,
+                            format!("protocol `{protocol}` has no method `{}`", member.name),
+                        );
+                        return;
+                    };
+                    let param_list: Vec<MirType> = params.into_iter().skip(1).collect();
+                    let mut operands = Vec::with_capacity(args.len());
+                    for (index, arg) in args.iter().enumerate() {
+                        let expected = param_list
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_else(|| self.type_of_expr(&arg.value));
+                        operands.push(self.lower_operand(&arg.value, expected));
+                    }
+                    self.lower_protocol_dispatch(
+                        expr.span,
+                        protocol,
+                        &member.name,
+                        &receiver,
+                        &operands,
+                        &ret,
+                        dest,
+                    );
+                    return;
+                }
                 let resolved = self.signatures.resolve_method(&receiver_ty, &member.name);
                 if let Some(instance) = resolved.as_ref().and_then(|method| method.instance.clone())
                 {
@@ -2584,6 +2935,84 @@ impl<'a> FunctionLowerer<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_protocol_dispatch(
+        &mut self,
+        span: aurora_ast::Span,
+        protocol: &str,
+        method: &str,
+        receiver: &Operand,
+        args: &[Operand],
+        ret: &MirType,
+        dest: Place,
+    ) {
+        let implementors = self.signatures.protocol_implementors(protocol);
+        if implementors.is_empty() {
+            self.error(
+                span,
+                format!("protocol `{protocol}` has no concrete implementations"),
+            );
+            return;
+        }
+
+        let call_temp = self.temp("protocol_call", ret.clone());
+        let tag_place = self.temp("protocol_tag", MirType::i64());
+        self.assign(
+            span,
+            tag_place.clone(),
+            Rvalue::ProtocolTag(receiver.clone()),
+        );
+
+        let join_block = self.new_block();
+        let failure_block = self.new_block();
+        let branch_blocks = implementors
+            .iter()
+            .map(|_| self.new_block())
+            .collect::<Vec<_>>();
+        let targets = branch_blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (i64::try_from(index).unwrap_or(0), *block))
+            .collect();
+        self.terminate(Terminator::SwitchInt {
+            discr: Operand::Copy(tag_place),
+            targets,
+            otherwise: failure_block,
+        });
+
+        for (implementation, block) in implementors.into_iter().zip(branch_blocks) {
+            self.current = block;
+            let unwrapped = self.temp("protocol_unwrap", implementation.clone());
+            self.assign(
+                span,
+                unwrapped.clone(),
+                Rvalue::UnwrapProtocol {
+                    operand: receiver.clone(),
+                    target: implementation,
+                },
+            );
+            self.assign(
+                span,
+                call_temp.clone(),
+                Rvalue::Call {
+                    callee: Callee::Method {
+                        receiver: Operand::Copy(unwrapped),
+                        name: method.to_string(),
+                    },
+                    args: args.to_vec(),
+                },
+            );
+            self.goto(join_block);
+        }
+
+        self.current = failure_block;
+        self.terminate(Terminator::Unreachable);
+        self.current = join_block;
+        if !ret.is_unit() && !self.type_of_place(&dest).is_unit() {
+            self.assign_use(span, dest, Operand::Copy(call_temp));
+        }
+    }
+
     fn lower_struct_literal(
         &mut self,
         expr: &Expr,
@@ -2597,10 +3026,19 @@ impl<'a> FunctionLowerer<'a> {
             .collect::<Vec<_>>()
             .join(".");
 
+        let dest_ty = self.type_of_place(&dest);
         if path.len() >= 2 {
-            let enum_name = path[0].name.clone();
-            let variant = path[1].name.clone();
-            if let Some(definition) = self.signatures.enum_variant(&enum_name, &variant) {
+            let actuals = fields
+                .iter()
+                .map(|(name, value)| (Some(name.name.as_str()), self.type_of_expr(value)))
+                .collect::<Vec<_>>();
+            if let Some((enum_name, variant)) =
+                self.resolve_enum_variant_path(path, Some(&dest_ty), Some(&actuals))
+            {
+                let Some(definition) = self.signatures.enum_variant(&enum_name, &variant) else {
+                    self.error(expr.span, "unsupported enum variant construction");
+                    return;
+                };
                 let expected_fields = match &definition.kind {
                     VariantKind::Struct(fields) => fields.clone(),
                     _ => Vec::new(),
@@ -2650,7 +3088,6 @@ impl<'a> FunctionLowerer<'a> {
         let struct_name = path
             .first()
             .map_or_else(|| path_name.clone(), |part| part.name.clone());
-        let dest_ty = self.type_of_place(&dest);
         let actual_name = match &dest_ty {
             MirType::Struct(name)
                 if *name == struct_name || name.starts_with(&format!("{struct_name}$")) =>
@@ -2730,6 +3167,34 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn lower_operand(&mut self, expr: &Expr, expected: MirType) -> Operand {
+        if let MirType::Protocol(protocol) = &expected {
+            let source_ty = self.type_of_expr(expr);
+            if !matches!(
+                source_ty,
+                MirType::Protocol(_) | MirType::Unknown | MirType::Unit | MirType::Never
+            ) {
+                if let Some(tag) = self.signatures.protocol_tag(protocol, &source_ty) {
+                    let value = self.temp("protocol_value", source_ty);
+                    self.lower_expr(expr, value.clone());
+                    let wrapped = self.temp("protocol", expected.clone());
+                    self.assign(
+                        expr.span,
+                        wrapped.clone(),
+                        Rvalue::WrapProtocol {
+                            operand: Operand::Copy(value),
+                            protocol: protocol.clone(),
+                            tag,
+                        },
+                    );
+                    return Operand::Copy(wrapped);
+                }
+                self.error(
+                    expr.span,
+                    format!("type `{source_ty}` does not implement protocol `{protocol}`"),
+                );
+                return Operand::Const(Constant::Unit);
+            }
+        }
         match &expr.kind {
             ExprKind::Literal(literal) => Operand::Const(constant_from_literal(literal)),
             ExprKind::Variable(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. } => {
@@ -2871,7 +3336,7 @@ impl<'a> FunctionLowerer<'a> {
                 .lookup_local(&name.name)
                 .map_or(MirType::Unknown, |local| self.locals[local].ty.clone()),
             ExprKind::Path(path) => {
-                if let Some((enum_name, _)) = self.enum_variant_path(path) {
+                if let Some((enum_name, _)) = self.resolve_enum_variant_path(path, None, None) {
                     MirType::Enum(enum_name)
                 } else {
                     MirType::Unknown
@@ -2940,7 +3405,12 @@ impl<'a> FunctionLowerer<'a> {
             }
             ExprKind::StructLiteral { path, fields } => {
                 if path.len() >= 2 {
-                    MirType::Enum(path[0].name.clone())
+                    let actuals = fields
+                        .iter()
+                        .map(|(name, value)| (Some(name.name.as_str()), self.type_of_expr(value)))
+                        .collect::<Vec<_>>();
+                    self.resolve_enum_variant_path(path, None, Some(&actuals))
+                        .map_or(MirType::Unknown, |(enum_name, _)| MirType::Enum(enum_name))
                 } else {
                     self.struct_literal_type(path, fields)
                 }
@@ -2997,7 +3467,18 @@ impl<'a> FunctionLowerer<'a> {
             _ => (callee, None),
         };
         if let Some(path) = expr_path_parts(callee) {
-            if let Some((enum_name, _)) = self.enum_variant_path(&path) {
+            let actuals = args
+                .iter()
+                .map(|arg| {
+                    (
+                        arg.name.as_ref().map(|name| name.name.as_str()),
+                        self.type_of_expr(&arg.value),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if let Some((enum_name, _)) =
+                self.resolve_enum_variant_path(&path, None, Some(&actuals))
+            {
                 return MirType::Enum(enum_name);
             }
         }
@@ -3044,6 +3525,14 @@ impl<'a> FunctionLowerer<'a> {
                     .unwrap_or(MirType::Unknown);
             }
             let receiver = self.type_of_expr(object);
+            if let MirType::Protocol(protocol) = &receiver {
+                return self
+                    .signatures
+                    .protocol_signature(protocol, &member.name)
+                    .map(|(_, ret)| ret)
+                    .or_else(|| Signatures::builtin_return(&member.name))
+                    .unwrap_or(MirType::Unknown);
+            }
             return self
                 .signatures
                 .method_return(&receiver, &member.name)
@@ -3076,15 +3565,42 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
-    fn enum_variant_path(&self, path: &[Ident]) -> Option<(String, String)> {
+    fn resolve_enum_variant_path(
+        &self,
+        path: &[Ident],
+        expected: Option<&MirType>,
+        actuals: Option<&[(Option<&str>, MirType)]>,
+    ) -> Option<(String, String)> {
         if path.len() < 2 {
             return None;
         }
-        let enum_name = &path[0].name;
-        let variant = &path[1].name;
-        self.signatures
-            .enum_variant(enum_name, variant)
-            .map(|_| (enum_name.clone(), variant.clone()))
+        let base = path[0].name.as_str();
+        let variant = path[1].name.as_str();
+        if let Some(MirType::Enum(actual)) = expected {
+            if self.signatures.enum_matches_base(actual, base)
+                && self.signatures.enum_variant(actual, variant).is_some()
+            {
+                return Some((actual.clone(), variant.to_string()));
+            }
+        }
+        let is_generic = self
+            .signatures
+            .generic_enums
+            .iter()
+            .any(|decl| decl.name.name == base);
+        if !is_generic && self.signatures.enum_variant(base, variant).is_some() {
+            return Some((base.to_string(), variant.to_string()));
+        }
+        if is_generic {
+            let actuals = actuals?;
+            let instance = self
+                .signatures
+                .infer_enum_instance(base, variant, actuals)?;
+            if self.signatures.enum_variant(&instance, variant).is_some() {
+                return Some((instance, variant.to_string()));
+            }
+        }
+        None
     }
 
     fn module_path(&self, expr: &Expr) -> Option<String> {

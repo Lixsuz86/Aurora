@@ -153,6 +153,12 @@ impl<'a> Generator<'a> {
             "declare ptr @av_array_boxed_slot(ptr, i64)",
             "declare void @av_array_box(ptr, ptr)",
             "declare ptr @av_array_unbox(ptr)",
+            "declare ptr @malloc(i64)",
+            "declare void @av_cast_int(ptr, ptr)",
+            "declare void @av_cast_float(ptr, ptr)",
+            "declare void @av_cast_bool(ptr, ptr)",
+            "declare void @av_cast_string(ptr, ptr)",
+            "declare void @av_cast_ptr(ptr, ptr)",
             "declare double @llvm.pow.f64(double, double)",
             "declare float @llvm.pow.f32(float, float)",
         ] {
@@ -378,6 +384,53 @@ impl FunctionGen<'_> {
                 Ok((value, target.clone()))
             }
             Rvalue::Discriminant(place) => self.emit_discriminant(place),
+            Rvalue::WrapProtocol {
+                operand,
+                protocol,
+                tag,
+            } => {
+                let (value, value_ty) = self.emit_operand(operand)?;
+                let size = mir_type_size(self.module, &value_ty)?;
+                let boxed = self.temp();
+                let _ = writeln!(self.body, "  {boxed} = call ptr @malloc(i64 {size})");
+                let llvm_ty = llvm_value_type(self.module, &value_ty)?;
+                let _ = writeln!(self.body, "  store {llvm_ty} {value}, ptr {boxed}");
+                let tagged = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {tagged} = insertvalue {{ i64, ptr }} poison, i64 {tag}, 0"
+                );
+                let result = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {result} = insertvalue {{ i64, ptr }} {tagged}, ptr {boxed}, 1"
+                );
+                Ok((result, MirType::Protocol(protocol.clone())))
+            }
+            Rvalue::ProtocolTag(operand) => {
+                let (value, _) = self.emit_operand(operand)?;
+                let temp = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {temp} = extractvalue {{ i64, ptr }} {value}, 0"
+                );
+                Ok((temp, MirType::i64()))
+            }
+            Rvalue::UnwrapProtocol { operand, target } => {
+                let (value, _) = self.emit_operand(operand)?;
+                let pointer = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {pointer} = extractvalue {{ i64, ptr }} {value}, 1"
+                );
+                let temp = self.temp();
+                let _ = writeln!(
+                    self.body,
+                    "  {temp} = load {}, ptr {pointer}",
+                    llvm_value_type(self.module, target)?
+                );
+                Ok((temp, target.clone()))
+            }
             Rvalue::SizeOf(ty) => Ok((mir_type_size(self.module, ty)?.to_string(), MirType::i64())),
             Rvalue::AlignOf(ty) => {
                 Ok((mir_type_align(self.module, ty)?.to_string(), MirType::i64()))
@@ -1469,10 +1522,34 @@ impl FunctionGen<'_> {
             (MirType::String, MirType::String) | (MirType::Ptr { .. }, MirType::Ptr { .. }) => {
                 Ok(value)
             }
+            (
+                MirType::Bool | MirType::Int { .. } | MirType::Float { .. } | MirType::Char,
+                MirType::String,
+            ) => self.runtime_cast(value, from, to, "av_cast_string"),
+            (MirType::String, MirType::Bool) => self.runtime_cast(value, from, to, "av_cast_bool"),
+            (MirType::String, MirType::Int { .. }) => {
+                self.runtime_cast(value, from, to, "av_cast_int")
+            }
+            (MirType::String, MirType::Float { .. }) => {
+                self.runtime_cast(value, from, to, "av_cast_float")
+            }
             _ => Err(CodegenError::Unsupported(format!(
                 "cannot convert `{from}` to `{to}` in the MIR native backend"
             ))),
         }
+    }
+
+    fn runtime_cast(
+        &mut self,
+        value: String,
+        from: &MirType,
+        to: &MirType,
+        symbol: &str,
+    ) -> Result<String, CodegenError> {
+        let boxed = self.box_value(value, from)?;
+        let out = self.av_slot();
+        let _ = writeln!(self.body, "  call void @{symbol}(ptr {out}, ptr {boxed})");
+        self.unbox(&out, to)
     }
 
     fn place_type(&self, place: &Place) -> MirType {
@@ -1780,6 +1857,7 @@ fn llvm_value_type_inner(
         MirType::String | MirType::Ptr { .. } | MirType::Array { size: None, .. } => {
             Ok("ptr".to_string())
         }
+        MirType::Protocol(_) => Ok("{ i64, ptr }".to_string()),
         MirType::Tuple(items) => {
             let mut fields = Vec::with_capacity(items.len());
             for item in items {
@@ -1833,6 +1911,7 @@ fn mir_type_size(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
         MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
         MirType::Char => Ok(4),
         MirType::String | MirType::Ptr { .. } | MirType::Array { size: None, .. } => Ok(8),
+        MirType::Protocol(_) => Ok(16),
         MirType::Array {
             element,
             size: Some(size),
@@ -1877,6 +1956,7 @@ fn mir_type_align(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
         MirType::String
         | MirType::Ptr { .. }
         | MirType::Enum(_)
+        | MirType::Protocol(_)
         | MirType::Array { size: None, .. } => Ok(8),
         MirType::Array { element, .. } => mir_type_align(module, element),
         MirType::Tuple(items) => items.iter().try_fold(1u64, |align, item| {
@@ -2059,6 +2139,9 @@ fn collect_rvalue(value: &Rvalue, out: &mut Vec<String>) {
             }
         }
         Rvalue::AddressOf { place, .. } | Rvalue::Discriminant(place) => collect_place(place, out),
+        Rvalue::WrapProtocol { operand, .. }
+        | Rvalue::ProtocolTag(operand)
+        | Rvalue::UnwrapProtocol { operand, .. } => collect_operand(operand, out),
         Rvalue::Aggregate { fields, .. } => {
             for field in fields {
                 collect_operand(field, out);

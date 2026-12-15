@@ -504,6 +504,97 @@ def main() {
 }
 
 #[test]
+fn monomorphises_generic_enums() {
+    let module = lower_ok(
+        r"
+enum Maybe<T> {
+    None
+    Some(T)
+}
+
+def unwrap_or(value: Maybe<i64>, fallback: i64) -> i64 {
+    match value {
+        Maybe.None => fallback
+        Maybe.Some(x) => x
+    }
+}
+
+def main() {
+    let empty: Maybe<i64> = Maybe.None
+    let full: Maybe<i64> = Maybe.Some(41)
+    println(unwrap_or(empty, 7), unwrap_or(full, 0))
+}
+",
+    );
+
+    let enumeration = module
+        .enums
+        .iter()
+        .find(|item| item.name == "Maybe$i64")
+        .expect("Maybe<i64> instance");
+    assert_eq!(enumeration.variants.len(), 2);
+    assert!(module.function("Maybe").is_none());
+    assert_eq!(
+        module
+            .function("unwrap_or")
+            .expect("unwrap_or function")
+            .params
+            .len(),
+        2
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("Maybe$i64.Some(41)"), "{text}");
+    assert!(text.contains("as Some[0]"), "{text}");
+}
+
+#[test]
+fn dispatches_protocol_calls() {
+    let module = lower_ok(
+        r#"
+protocol Describable {
+    def describe(self) -> string
+    def shout(self) -> string {
+        self.describe() + "!"
+    }
+}
+
+struct User {
+    name: string
+}
+
+extend User: Describable {
+    def describe(self) -> string {
+        self.name
+    }
+}
+
+def introduce(thing: Describable) -> string {
+    thing.shout()
+}
+
+def main() {
+    println(introduce(User(name: "ada")))
+}
+"#,
+    );
+
+    let introduce = module
+        .function("introduce")
+        .expect("introduce should be lowered");
+    assert_eq!(
+        introduce.local_ty(introduce.params[0]),
+        MirType::Protocol("Describable".to_string())
+    );
+    assert!(module.function("User.shout").is_some());
+    let text = print_module(&module);
+    assert!(text.contains("protocol_tag(_0)"), "{text}");
+    assert!(text.contains("unwrap(_0 as User)"), "{text}");
+    assert!(text.contains("call _4.shout()"), "{text}");
+    assert!(text.contains("call _0.describe()"), "{text}");
+}
+
+#[test]
 fn verifier_rejects_missing_terminator() {
     let module = Module {
         functions: vec![Function {

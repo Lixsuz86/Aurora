@@ -479,6 +479,95 @@ def main() {
 }
 
 #[test]
+fn mir_runs_generic_enums() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r#"
+enum Maybe<T> {
+    None
+    Some(T)
+}
+
+def unwrap_or(value: Maybe<i64>, fallback: i64) -> i64 {
+    match value {
+        Maybe.None => fallback
+        Maybe.Some(x) => x
+    }
+}
+
+def main() {
+    let empty: Maybe<i64> = Maybe.None
+    let full: Maybe<i64> = Maybe.Some(41)
+    let boxed: Maybe<string> = Maybe.Some("ok")
+    let label = match boxed {
+        Maybe.None => "none"
+        Maybe.Some(text) => text
+    }
+    println(unwrap_or(empty, 7), unwrap_or(full, 0), label)
+}
+"#,
+    );
+
+    let output = run_native(&program, "generic-enums-mir", true);
+    assert_eq!(output, "7 41 ok\n");
+}
+
+#[test]
+fn mir_runs_protocol_dispatch() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r#"
+protocol Describable {
+    def describe(self) -> string
+    def shout(self) -> string {
+        self.describe() + "!"
+    }
+}
+
+struct User {
+    name: string
+}
+
+extend User: Describable {
+    def describe(self) -> string {
+        "User " + self.name
+    }
+}
+
+struct Robot {
+    id: i64
+}
+
+extend Robot: Describable {
+    def describe(self) -> string {
+        "Robot #" + (self.id as string)
+    }
+}
+
+def introduce(thing: Describable) -> string {
+    thing.shout()
+}
+
+def main() {
+    println(introduce(User(name: "Ada")))
+    println(introduce(Robot(id: 7)))
+}
+"#,
+    );
+
+    let output = run_native(&program, "protocol-mir", true);
+    assert_eq!(output, "User Ada!\nRobot #7!\n");
+}
+
+#[test]
 fn mir_infers_script_return_type() {
     if find_clang().is_none() {
         eprintln!("clang not available; skipping native execution test");

@@ -166,6 +166,15 @@ impl fmt::Display for Rvalue {
                 }
             }
             Self::Discriminant(place) => write!(f, "discriminant({place})"),
+            Self::WrapProtocol {
+                operand,
+                protocol,
+                tag,
+            } => write!(f, "wrap {protocol}#{tag}({operand})"),
+            Self::ProtocolTag(operand) => write!(f, "protocol_tag({operand})"),
+            Self::UnwrapProtocol { operand, target } => {
+                write!(f, "unwrap({operand} as {target})")
+            }
             Self::SizeOf(ty) => write!(f, "sizeof({ty})"),
             Self::AlignOf(ty) => write!(f, "alignof({ty})"),
         }

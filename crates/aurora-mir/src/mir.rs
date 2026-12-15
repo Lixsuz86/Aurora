@@ -324,6 +324,19 @@ pub enum Rvalue {
     },
     /// Reads the discriminant (variant index) of an enum place as `i64`.
     Discriminant(Place),
+    /// Boxes a concrete value as a protocol object with the given tag.
+    WrapProtocol {
+        operand: Operand,
+        protocol: String,
+        tag: i64,
+    },
+    /// Reads the runtime implementor tag of a protocol object as `i64`.
+    ProtocolTag(Operand),
+    /// Extracts the concrete boxed value from a protocol object.
+    UnwrapProtocol {
+        operand: Operand,
+        target: MirType,
+    },
     SizeOf(MirType),
     AlignOf(MirType),
 }
