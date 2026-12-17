@@ -9,6 +9,7 @@ members = [
     "crates/aurora-runtime",
     "crates/aurora-vm",
     "crates/aurora-codegen",
+    "crates/aurora-x64",
     "crates/aurora-cli",
 ]
 
@@ -31,6 +32,7 @@ aurora-mir = { path = "crates/aurora-mir", version = "0.1.0" }
 aurora-runtime = { path = "crates/aurora-runtime", version = "0.1.0" }
 aurora-vm = { path = "crates/aurora-vm", version = "0.1.0" }
 aurora-codegen = { path = "crates/aurora-codegen", version = "0.1.0" }
+aurora-x64 = { path = "crates/aurora-x64", version = "0.1.0" }
 
 # External utility dependencies
 thiserror = "2.0"

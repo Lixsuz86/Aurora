@@ -184,9 +184,17 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 - [x] MIR `mem2reg` ve temel sadeleştirmeler (`simplify`, `Rvalue::Phi`).
 
 ### P2 — Kendi x86-64 backend'i
-- [ ] Aynı MIR üzerinden instruction selection.
-- [ ] Linear-scan register allocation.
-- [ ] Assembly/object üretimi ve linker entegrasyonu.
+- [x] P2.1: `aurora-x64` crate iskeleti, Win64 ABI modülü, stack-slot tabanlı
+  skaler/kontrol akışı lowering'ı, string rodata'sı, `println`/`print` ve
+  `av_*` runtime sınırı, `clang` ile assemble/link hattı,
+  `aurora aot --backend x64` + `--emit-asm`, LLVM/x64 diferansiyel test
+  iskeleti.
+- [ ] P2.2: Skaler kapsamın derinleştirilmesi ve kontrol akışı uç durumları.
+- [ ] P2.3: Aggregate (struct/enum/tuple/array) ve bellek/deref lowering'ı.
+- [ ] P2.4: Closure, protokol dispatch ve intrinsics.
+- [ ] P2.5: Linear-scan register allocation ve peephole iyileştirmeleri.
+- [ ] P2.6: Object üretimi, toolchain bağımsızlığı, LLVM paritesi ve
+  varsayılan backend.
 
 > Ayrıntılar: [`docs/mir.md`](docs/mir.md)
 

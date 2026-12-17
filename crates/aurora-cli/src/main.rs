@@ -32,6 +32,7 @@ fn main() {
             target,
             lto,
             emit_llvm,
+            emit_asm,
             backend,
         }) => aot_file(
             &file,
@@ -40,6 +41,7 @@ fn main() {
             target.as_deref(),
             lto,
             emit_llvm,
+            emit_asm,
             backend,
         ),
         Some(Commands::Mir { file }) => mir_file(&file),
@@ -308,6 +310,7 @@ fn aot_file(
     target: Option<&str>,
     lto: bool,
     emit_llvm: bool,
+    emit_asm: bool,
     backend: AotBackend,
 ) -> i32 {
     let source = match fs::read_to_string(path) {
@@ -373,6 +376,12 @@ fn aot_file(
             AotBackend::Bytecode => aurora_codegen::generate_ir(&program, target),
             AotBackend::Mir => aurora_codegen::lower_to_mir(&program)
                 .and_then(|module| aurora_codegen::generate_mir_ir(&module, target)),
+            AotBackend::X64 => {
+                eprintln!(
+                    "LLVM IR emission is not available for --backend x64; use --emit-asm instead."
+                );
+                return 1;
+            }
         };
         match generated {
             Ok(ir) => {
@@ -390,15 +399,56 @@ fn aot_file(
         }
     }
 
+    if emit_asm {
+        if backend != AotBackend::X64 {
+            eprintln!("--emit-asm is only supported with --backend x64 for now.");
+            return 1;
+        }
+        let module = match aurora_codegen::lower_to_mir(&program) {
+            Ok(module) => module,
+            Err(err) => {
+                eprintln!("MIR lowering failed: {err}");
+                return 1;
+            }
+        };
+        match aurora_x64::generate_assembly(&module) {
+            Ok(assembly) => {
+                let asm_path = output_path.with_extension("s");
+                if let Err(err) = fs::write(&asm_path, assembly) {
+                    eprintln!("Failed to write assembly '{}': {err}", asm_path.display());
+                    return 1;
+                }
+                println!("Wrote x86-64 assembly to '{}'", asm_path.display());
+            }
+            Err(err) => {
+                eprintln!("x86-64 code generation failed: {err}");
+                return 1;
+            }
+        }
+    }
+
     let options = aurora_codegen::NativeOptions {
         opt_level: opt,
         target: target.map(ToString::to_string),
         lto,
     };
 
-    let compiled = match backend {
-        AotBackend::Bytecode => aurora_codegen::compile_native(&program, &output_path, &options),
-        AotBackend::Mir => aurora_codegen::compile_native_via_mir(&program, &output_path, &options),
+    let compiled: Result<(), String> = match backend {
+        AotBackend::Bytecode => aurora_codegen::compile_native(&program, &output_path, &options)
+            .map_err(|err| err.to_string()),
+        AotBackend::Mir => aurora_codegen::compile_native_via_mir(&program, &output_path, &options)
+            .map_err(|err| err.to_string()),
+        AotBackend::X64 => aurora_codegen::lower_to_mir(&program)
+            .map_err(|err| err.to_string())
+            .and_then(|module| {
+                let options = aurora_x64::X64Options {
+                    opt_level: opt,
+                    target: target.map(ToString::to_string),
+                    lto,
+                };
+                aurora_x64::compile_module(&module, &output_path, &options)
+                    .map_err(|err| err.to_string())
+            }),
     };
 
     match compiled {
@@ -410,6 +460,7 @@ fn aot_file(
                 match backend {
                     AotBackend::Bytecode => "bytecode",
                     AotBackend::Mir => "MIR",
+                    AotBackend::X64 => "x86-64",
                 },
                 opt.min(3)
             );

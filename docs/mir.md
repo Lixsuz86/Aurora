@@ -221,14 +221,46 @@ somut metodu doğrudan çağırır.
 Native MIR hattı optimize edilmiş MIR'i kullanır; VM tarafı kendi bytecode
 yolunu korur.
 
+## P2: x86-64 backend'i
+
+`aurora-x64` crate'i yalnızca tipli MIR'i tüketir; `aurora-vm`, bytecode ve
+LLVM IR hattına bağımlı değildir. Ortak C ABI runtime'ı (`av_*`) artık
+`aurora-runtime` crate'inde yaşar ve LLVM ile x86-64 backend'leri tarafından
+paylaşılır.
+
+P2.1 dilimi uçtan uca hattı kurar:
+
+- **Win64 ABI izolasyonu** (`abi.rs`): argüman register tabloları, 32 baytlık
+  shadow space ve stack argüman offset'leri ABI modülünde tutulur; System V
+  desteği sonraki bir dilimde aynı arayüz üzerinden eklenecektir.
+- **Stack-slot tabanlı lowering** (`assembler.rs`): tüm local ve geçici
+  değerler `[rbp - offset]` yuvalarında yaşar. Skaler sabitler, kopyalama,
+  tamsayı/float/bool ikili ve tekli işlemler, karşılaştırmalar, cast/coerce,
+  `if`/`goto`/`switch`/`return`, kullanıcı fonksiyon çağrıları (Win64
+  register/stack argümanları), `Phi` kenar yazımları ve `println`/`print`
+  runtime sınırı desteklenir.
+- **Runtime sınırı**: skaler değerler native register/stack'te taşınır;
+  `println`/`print`, string birleştirme/karşılaştırma ve runtime cast'leri
+  `av_*` C ABI'si üzerinden çalışır. String literaller `.rdata` bölümüne
+  yerleştirilir.
+- **Toolchain hattı**: üretilen Intel sözdizimi assembly geçici dizine
+  yazılır, `aurora_runtime.c` ile birlikte `clang` kullanılarak derlenip
+  bağlanır. `--emit-asm` üretilen `.s` dosyasını korur.
+- **Diferansiyel testler**: skaler/kontrol akışı, Fibonacci, string dönüşleri,
+  karışık register/stack argümanları ve CLI üzerinden `--backend x64` çıktısı
+  VM/LLVM çıktısıyla karşılaştırılır.
+
+Kapsam dışı MIR yapıları (aggregate'ler, bellek projeksiyonları, closure,
+protokol, intrinsics, register allocation) açık `Unsupported` hatalarıyla
+raporlanır ve sonraki P2 dilimlerinde ele alınır.
+
 ## Sonraki adım
 
-P1 tamamlandı. Sonraki adımlar:
+P1 ve P2.1 tamamlandı. Sonraki adımlar:
 
-1. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi ve
-   bilinen front-end/VM farklarının kapatılması.
-2. P2: kendi x86-64 backend'i aynı MIR üzerinden instruction selection,
-   register allocation ve object/linker entegrasyonu.
+1. P2.2–P2.6: skaler kapsamın uç durumları, aggregate/bellek, closure/protokol
+   ve intrinsics, register allocation, object üretimi ve parite.
+2. `--backend mir` / `--backend x64` yollarını varsayılan yapmadan önce kapsam
+   paritesi ve bilinen front-end/VM farklarının kapatılması.
 
-Kendi x86-64 backend'i (P2), MIR oturduğu için aynı temsil üzerinden
-başlayacaktır.
+Kendi x86-64 backend'i, MIR oturduğu için aynı temsil üzerinden ilerler.

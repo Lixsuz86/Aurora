@@ -11,6 +11,8 @@ pub enum AotBackend {
     Bytecode,
     /// Typed MIR-to-LLVM pipeline (P1, scalar subset).
     Mir,
+    /// Native x86-64 backend consuming typed MIR directly (P2, Windows x64 first).
+    X64,
 }
 
 #[derive(ClapParser, Debug)]
@@ -76,6 +78,9 @@ pub enum Commands {
         /// Also write the generated LLVM IR next to the output
         #[arg(long)]
         emit_llvm: bool,
+        /// Also write the generated x86-64 assembly next to the output
+        #[arg(long)]
+        emit_asm: bool,
         /// Code generation pipeline
         #[arg(long, value_enum, default_value_t = AotBackend::Bytecode)]
         backend: AotBackend,

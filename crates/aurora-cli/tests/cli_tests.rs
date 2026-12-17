@@ -320,3 +320,103 @@ fn test_cli_aot_mir_backend_runs_and_matches_vm() {
     let vm_stdout = String::from_utf8_lossy(&vm.stdout).replace("\r\n", "\n");
     assert_eq!(native_stdout, vm_stdout);
 }
+
+#[test]
+fn test_cli_aot_x64_backend_runs_and_matches_vm() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/01_basics.au");
+    let exe = std::env::temp_dir().join(format!(
+        "aurora_cli_x64_{}{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+
+    if aurora_x64::find_clang().is_none() {
+        eprintln!("clang not available; skipping x64 AOT CLI test");
+        return;
+    }
+
+    let compile = Command::new(bin)
+        .arg("aot")
+        .arg(&sample)
+        .arg("--backend")
+        .arg("x64")
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("Failed to execute aurora aot --backend x64");
+    assert!(
+        compile.status.success(),
+        "x64 AOT failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let native = Command::new(&exe)
+        .output()
+        .expect("Failed to run x64 binary");
+    let _ = fs::remove_file(&exe);
+    assert!(
+        native.status.success(),
+        "x64 binary failed:\n{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let vm = Command::new(bin)
+        .arg("run")
+        .arg(&sample)
+        .output()
+        .expect("Failed to run sample on the VM");
+    assert!(vm.status.success());
+
+    let native_stdout = String::from_utf8_lossy(&native.stdout).replace("\r\n", "\n");
+    let vm_stdout = String::from_utf8_lossy(&vm.stdout).replace("\r\n", "\n");
+    assert_eq!(native_stdout, vm_stdout);
+    assert!(
+        native_stdout.contains("Aurora 4 7 yes large"),
+        "{native_stdout}"
+    );
+}
+
+#[test]
+fn test_cli_aot_x64_emit_asm() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/01_basics.au");
+    let exe = std::env::temp_dir().join(format!(
+        "aurora_cli_x64_asm_{}{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    let asm = exe.with_extension("s");
+    let _ = fs::remove_file(&exe);
+    let _ = fs::remove_file(&asm);
+
+    if aurora_x64::find_clang().is_none() {
+        eprintln!("clang not available; skipping x64 --emit-asm CLI test");
+        return;
+    }
+
+    let compile = Command::new(bin)
+        .arg("aot")
+        .arg(&sample)
+        .arg("--backend")
+        .arg("x64")
+        .arg("--emit-asm")
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("Failed to execute aurora aot --backend x64 --emit-asm");
+    assert!(
+        compile.status.success(),
+        "x64 AOT with --emit-asm failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let assembly = fs::read_to_string(&asm).expect("assembly file should be written");
+    assert!(assembly.contains(".intel_syntax noprefix"), "{assembly}");
+    assert!(assembly.contains("call av_print"), "{assembly}");
+    assert!(!assembly.contains("bytecode"), "{assembly}");
+    assert!(exe.is_file(), "native executable should be produced");
+
+    let _ = fs::remove_file(&exe);
+    let _ = fs::remove_file(&asm);
+}
