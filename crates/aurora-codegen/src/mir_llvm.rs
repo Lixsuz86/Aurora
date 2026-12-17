@@ -13,8 +13,8 @@
 
 use crate::{natives, CodegenError};
 use aurora_mir::{
-    AggregateKind, BinOp, Callee, Constant, Function, MirType, Module, Operand, Place, Projection,
-    Rvalue, Statement, Terminator, UnOp,
+    AggregateKind, BinOp, BlockId, Callee, Constant, Function, MirType, Module, Operand, Place,
+    Projection, Rvalue, Statement, Terminator, UnOp,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -73,6 +73,7 @@ impl<'a> Generator<'a> {
                 allocas: String::new(),
                 body: String::new(),
                 temp_id: 0,
+                current_block: 0,
             }
             .emit()?;
             self.bodies.push_str(&body);
@@ -213,6 +214,7 @@ struct FunctionGen<'a> {
     allocas: String,
     body: String,
     temp_id: usize,
+    current_block: BlockId,
 }
 
 impl FunctionGen<'_> {
@@ -221,6 +223,7 @@ impl FunctionGen<'_> {
         self.store_parameters()?;
 
         for (index, block) in self.function.blocks.iter().enumerate() {
+            self.current_block = index;
             let _ = writeln!(self.body, "bb{index}:");
             for statement in &block.statements {
                 self.emit_statement(statement)?;
@@ -299,6 +302,14 @@ impl FunctionGen<'_> {
             return Ok(());
         }
 
+        if matches!(value, Rvalue::Phi(_)) {
+            // Phi destinations are written by `materialize_phi_edges` at the
+            // end of each predecessor block, so the target block only reads
+            // the slot. This keeps loops and back edges independent of block
+            // emission order.
+            return Ok(());
+        }
+
         let (value, value_ty) = self.emit_rvalue(value, &dest_ty)?;
         let (ptr, place_ty) = self.place_pointer(place)?;
         let value = self.coerce(value, &value_ty, &place_ty)?;
@@ -310,7 +321,64 @@ impl FunctionGen<'_> {
         Ok(())
     }
 
+    fn materialize_phi_edges(&mut self, terminator: &Terminator) -> Result<(), CodegenError> {
+        let mut targets = match terminator {
+            Terminator::Goto(target) => vec![*target],
+            Terminator::If {
+                then_block,
+                else_block,
+                ..
+            } => vec![*then_block, *else_block],
+            Terminator::SwitchInt {
+                targets, otherwise, ..
+            } => {
+                let mut list: Vec<BlockId> = targets.iter().map(|(_, target)| *target).collect();
+                list.push(*otherwise);
+                list
+            }
+            Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+        };
+        targets.dedup();
+
+        let mut work = Vec::new();
+        for target in targets {
+            let Some(block) = self.function.blocks.get(target) else {
+                continue;
+            };
+            for statement in &block.statements {
+                let Statement::Assign {
+                    place,
+                    value: Rvalue::Phi(edges),
+                    ..
+                } = statement
+                else {
+                    break;
+                };
+                work.push((place.clone(), edges.clone()));
+            }
+        }
+
+        for (place, edges) in work {
+            let pred = self.current_block;
+            let Some((_, operand)) = edges.iter().find(|(edge_pred, _)| *edge_pred == pred) else {
+                continue;
+            };
+            let dest_ty = self.place_type(&place);
+            let (value, value_ty) = self.emit_operand(operand)?;
+            let value = self.coerce(value, &value_ty, &dest_ty)?;
+            let (ptr, place_ty) = self.place_pointer(&place)?;
+            let value = self.coerce(value, &dest_ty, &place_ty)?;
+            let _ = writeln!(
+                self.body,
+                "  store {} {value}, ptr {ptr}",
+                llvm_value_type(self.module, &place_ty)?
+            );
+        }
+        Ok(())
+    }
+
     fn emit_terminator(&mut self, terminator: &Terminator) -> Result<(), CodegenError> {
+        self.materialize_phi_edges(terminator)?;
         match terminator {
             Terminator::Goto(target) => {
                 let _ = writeln!(self.body, "  br label %bb{target}");
@@ -431,6 +499,17 @@ impl FunctionGen<'_> {
                 );
                 Ok((temp, target.clone()))
             }
+            Rvalue::Closure {
+                function,
+                env_struct,
+                captures,
+            } => {
+                let result = self.emit_closure(function, env_struct.as_deref(), captures)?;
+                Ok((result, dest_ty.clone()))
+            }
+            Rvalue::Phi(_) => Err(CodegenError::Unsupported(
+                "phi can only be emitted as a direct assignment".to_string(),
+            )),
             Rvalue::SizeOf(ty) => Ok((mir_type_size(self.module, ty)?.to_string(), MirType::i64())),
             Rvalue::AlignOf(ty) => {
                 Ok((mir_type_align(self.module, ty)?.to_string(), MirType::i64()))
@@ -1035,10 +1114,140 @@ impl FunctionGen<'_> {
         match callee {
             Callee::Function(name) => self.emit_function_call(name, args, dest_ty),
             Callee::Method { receiver, name } => self.emit_method_call(receiver, name, args),
+            Callee::Indirect(callee) => self.emit_indirect_call(callee, args),
             Callee::Intrinsic(name) => Err(CodegenError::Unsupported(format!(
                 "intrinsic `{name}` is not supported by the MIR native backend yet"
             ))),
         }
+    }
+
+    fn emit_indirect_call(
+        &mut self,
+        callee: &Operand,
+        args: &[Operand],
+    ) -> Result<(String, MirType), CodegenError> {
+        let (closure, closure_ty) = self.emit_operand(callee)?;
+        let MirType::Function {
+            params,
+            return_type,
+        } = closure_ty
+        else {
+            return Err(CodegenError::Unsupported(format!(
+                "indirect call target has non-function MIR type `{closure_ty}`"
+            )));
+        };
+        if args.len() != params.len() {
+            return Err(CodegenError::Unsupported(format!(
+                "indirect call passes {} arguments but the function type expects {}",
+                args.len(),
+                params.len()
+            )));
+        }
+
+        let function = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {function} = extractvalue {{ ptr, ptr }} {closure}, 0"
+        );
+        let environment = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {environment} = extractvalue {{ ptr, ptr }} {closure}, 1"
+        );
+
+        let mut arguments = vec![format!("ptr {environment}")];
+        for (arg, param_ty) in args.iter().zip(&params) {
+            let (value, ty) = self.emit_operand(arg)?;
+            let value = self.coerce(value, &ty, param_ty)?;
+            arguments.push(format!(
+                "{} {value}",
+                llvm_value_type(self.module, param_ty)?
+            ));
+        }
+
+        let return_ty = llvm_value_type(self.module, &return_type)?;
+        if return_ty == "void" {
+            let _ = writeln!(
+                self.body,
+                "  call void {function}({})",
+                arguments.join(", ")
+            );
+            Ok((String::new(), MirType::Unit))
+        } else {
+            let temp = self.temp();
+            let _ = writeln!(
+                self.body,
+                "  {temp} = call {return_ty} {function}({})",
+                arguments.join(", ")
+            );
+            Ok((temp, *return_type))
+        }
+    }
+
+    fn emit_closure(
+        &mut self,
+        function: &str,
+        env_struct: Option<&str>,
+        captures: &[(String, Operand)],
+    ) -> Result<String, CodegenError> {
+        let Some(id) = self.function_ids.get(function).copied() else {
+            return Err(CodegenError::Unsupported(format!(
+                "closure function `{function}` is not defined in the MIR module"
+            )));
+        };
+
+        let mut env_ptr = "null".to_string();
+        if let Some(env_name) = env_struct {
+            if !captures.is_empty() {
+                let env_ty = MirType::Struct(env_name.to_string());
+                let llvm_env = llvm_value_type(self.module, &env_ty)?;
+                let size = mir_type_size(self.module, &env_ty)?;
+                let allocated = self.temp();
+                let _ = writeln!(self.body, "  {allocated} = call ptr @malloc(i64 {size})");
+                let definition = self.module.struct_def(env_name).ok_or_else(|| {
+                    CodegenError::Unsupported(format!(
+                        "closure environment `{env_name}` is not defined in the MIR module"
+                    ))
+                })?;
+                for (name, operand) in captures {
+                    let field_index = definition
+                        .fields
+                        .iter()
+                        .position(|field| &field.name == name)
+                        .ok_or_else(|| {
+                            CodegenError::Unsupported(format!(
+                                "closure environment `{env_name}` has no field `{name}`"
+                            ))
+                        })?;
+                    let field_ty = definition.fields[field_index].ty.clone();
+                    let (value, ty) = self.emit_operand(operand)?;
+                    let value = self.coerce(value, &ty, &field_ty)?;
+                    let slot = self.temp();
+                    let _ = writeln!(
+                        self.body,
+                        "  {slot} = getelementptr {llvm_env}, ptr {allocated}, i32 0, i32 {field_index}"
+                    );
+                    let _ = writeln!(
+                        self.body,
+                        "  store {} {value}, ptr {slot}",
+                        llvm_value_type(self.module, &field_ty)?
+                    );
+                }
+                env_ptr = allocated;
+            }
+        }
+
+        let tagged = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {tagged} = insertvalue {{ ptr, ptr }} poison, ptr @fn.{id}, 0"
+        );
+        let result = self.temp();
+        let _ = writeln!(
+            self.body,
+            "  {result} = insertvalue {{ ptr, ptr }} {tagged}, ptr {env_ptr}, 1"
+        );
+        Ok(result)
     }
 
     fn emit_method_call(
@@ -1792,6 +2001,34 @@ impl FunctionGen<'_> {
                             pointer = temp;
                             ty = *inner;
                         }
+                        MirType::Tuple(items) => {
+                            let index = match operand {
+                                Operand::Const(Constant::Int(index)) => usize::try_from(*index)
+                                    .map_err(|_| {
+                                        CodegenError::Unsupported(
+                                            "negative tuple index".to_string(),
+                                        )
+                                    })?,
+                                _ => {
+                                    return Err(CodegenError::Unsupported(
+                                        "dynamic tuple indexes are not supported".to_string(),
+                                    ));
+                                }
+                            };
+                            let element_ty = items.get(index).cloned().ok_or_else(|| {
+                                CodegenError::Unsupported(format!(
+                                    "tuple has no element at index {index}"
+                                ))
+                            })?;
+                            let llvm_ty = llvm_value_type(self.module, &ty)?;
+                            let temp = self.temp();
+                            let _ = writeln!(
+                                self.body,
+                                "  {temp} = getelementptr {llvm_ty}, ptr {pointer}, i32 0, i32 {index}"
+                            );
+                            pointer = temp;
+                            ty = element_ty;
+                        }
                         other => {
                             return Err(CodegenError::Unsupported(format!(
                                 "cannot index MIR type `{other}`"
@@ -1858,6 +2095,7 @@ fn llvm_value_type_inner(
             Ok("ptr".to_string())
         }
         MirType::Protocol(_) => Ok("{ i64, ptr }".to_string()),
+        MirType::Function { .. } => Ok("{ ptr, ptr }".to_string()),
         MirType::Tuple(items) => {
             let mut fields = Vec::with_capacity(items.len());
             for item in items {
@@ -1911,7 +2149,7 @@ fn mir_type_size(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
         MirType::Int { bits, .. } | MirType::Float { bits } => Ok(u64::from(*bits) / 8),
         MirType::Char => Ok(4),
         MirType::String | MirType::Ptr { .. } | MirType::Array { size: None, .. } => Ok(8),
-        MirType::Protocol(_) => Ok(16),
+        MirType::Protocol(_) | MirType::Function { .. } => Ok(16),
         MirType::Array {
             element,
             size: Some(size),
@@ -1957,6 +2195,7 @@ fn mir_type_align(module: &Module, ty: &MirType) -> Result<u64, CodegenError> {
         | MirType::Ptr { .. }
         | MirType::Enum(_)
         | MirType::Protocol(_)
+        | MirType::Function { .. }
         | MirType::Array { size: None, .. } => Ok(8),
         MirType::Array { element, .. } => mir_type_align(module, element),
         MirType::Tuple(items) => items.iter().try_fold(1u64, |align, item| {
@@ -2131,11 +2370,19 @@ fn collect_rvalue(value: &Rvalue, out: &mut Vec<String>) {
             collect_operand(right, out);
         }
         Rvalue::Call { callee, args } => {
-            if let Callee::Method { receiver, .. } = callee {
-                collect_operand(receiver, out);
+            match callee {
+                Callee::Method { receiver, .. } | Callee::Indirect(receiver) => {
+                    collect_operand(receiver, out);
+                }
+                Callee::Function(_) | Callee::Intrinsic(_) => {}
             }
             for arg in args {
                 collect_operand(arg, out);
+            }
+        }
+        Rvalue::Closure { captures, .. } => {
+            for (_, operand) in captures {
+                collect_operand(operand, out);
             }
         }
         Rvalue::AddressOf { place, .. } | Rvalue::Discriminant(place) => collect_place(place, out),
@@ -2145,6 +2392,11 @@ fn collect_rvalue(value: &Rvalue, out: &mut Vec<String>) {
         Rvalue::Aggregate { fields, .. } => {
             for field in fields {
                 collect_operand(field, out);
+            }
+        }
+        Rvalue::Phi(edges) => {
+            for (_, operand) in edges {
+                collect_operand(operand, out);
             }
         }
         Rvalue::SizeOf(_) | Rvalue::AlignOf(_) => {}

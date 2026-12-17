@@ -13,8 +13,8 @@ use crate::mir::{
 use crate::types::{mir_type_from_name, MirType};
 use aurora_ast::{
     AssignOp, BinaryOp, Block, CallArg, EnumDecl, EnumVariantKind, Expr, ExprKind, FunctionDecl,
-    Ident, ItemKind, Literal, Pattern, PatternKind, Program, Stmt, StmtKind, StructDecl, TypeExpr,
-    TypeExprKind, UnaryOp,
+    Ident, ItemKind, Literal, Param, Pattern, PatternKind, Program, Stmt, StmtKind, StructDecl,
+    TypeExpr, TypeExprKind, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -103,6 +103,10 @@ struct Signatures {
     generic_functions: Vec<FunctionDecl>,
     pending: RefCell<Vec<PendingInstance>>,
     queued: RefCell<HashSet<String>>,
+    lambda_counter: RefCell<usize>,
+    closure_functions: RefCell<Vec<Function>>,
+    closure_structs: RefCell<Vec<StructDef>>,
+    fn_wrappers: RefCell<HashSet<String>>,
 }
 
 impl Signatures {
@@ -300,6 +304,13 @@ impl Signatures {
         signatures
     }
 
+    fn next_lambda_id(&self) -> usize {
+        let mut counter = self.lambda_counter.borrow_mut();
+        let id = *counter;
+        *counter += 1;
+        id
+    }
+
     fn resolve_type_bound(&self, ty: &TypeExpr, bindings: &HashMap<String, MirType>) -> MirType {
         let mut resolved = self.resolve_type_expr_bound(ty, bindings);
         self.normalize_named_type(&mut resolved);
@@ -382,7 +393,16 @@ impl Signatures {
                     .map(|item| self.resolve_type_bound(item, bindings))
                     .collect(),
             ),
-            TypeExprKind::Function { .. } => MirType::Unknown,
+            TypeExprKind::Function {
+                params,
+                return_type,
+            } => MirType::Function {
+                params: params
+                    .iter()
+                    .map(|param| self.resolve_type_bound(param, bindings))
+                    .collect(),
+                return_type: Box::new(self.resolve_type_bound(return_type, bindings)),
+            },
             TypeExprKind::Unit => MirType::Unit,
         }
     }
@@ -455,6 +475,15 @@ impl Signatures {
                 for item in items {
                     self.normalize_named_type(item);
                 }
+            }
+            MirType::Function {
+                params,
+                return_type,
+            } => {
+                for param in params {
+                    self.normalize_named_type(param);
+                }
+                self.normalize_named_type(return_type);
             }
             _ => {}
         }
@@ -971,7 +1000,16 @@ fn resolve_type_expr(ty: &TypeExpr, type_params: &[String]) -> MirType {
                 .map(|item| resolve_type_expr(item, type_params))
                 .collect(),
         ),
-        TypeExprKind::Function { .. } => MirType::Unknown,
+        TypeExprKind::Function {
+            params,
+            return_type,
+        } => MirType::Function {
+            params: params
+                .iter()
+                .map(|param| resolve_type_expr(param, type_params))
+                .collect(),
+            return_type: Box::new(resolve_type_expr(return_type, type_params)),
+        },
         TypeExprKind::Unit => MirType::Unit,
     }
 }
@@ -1033,6 +1071,17 @@ fn token_of_type(ty: &MirType) -> String {
             format!("tuple_{parts}")
         }
         MirType::Range(inner) => format!("range_{}", token_of_type(inner)),
+        MirType::Function {
+            params,
+            return_type,
+        } => {
+            let params = params
+                .iter()
+                .map(token_of_type)
+                .collect::<Vec<_>>()
+                .join("_");
+            format!("def_{params}_to_{}", token_of_type(return_type))
+        }
         MirType::Struct(name) | MirType::Enum(name) | MirType::Protocol(name) => name
             .chars()
             .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
@@ -1101,6 +1150,21 @@ fn bind_type_from_expr(
                 }
             }
         }
+        TypeExprKind::Function {
+            params: expected_params,
+            return_type,
+        } => {
+            if let MirType::Function {
+                params: actual_params,
+                return_type: actual_return,
+            } = actual
+            {
+                for (expected, actual) in expected_params.iter().zip(actual_params) {
+                    bind_type_from_expr(expected, actual, params, bindings);
+                }
+                bind_type_from_expr(return_type, actual_return, params, bindings);
+            }
+        }
         _ => {}
     }
 }
@@ -1145,6 +1209,15 @@ fn normalize_named_type_free(ty: &mut MirType, enums: &[String], protocols: &[St
             for item in items {
                 normalize_named_type_free(item, enums, protocols);
             }
+        }
+        MirType::Function {
+            params,
+            return_type,
+        } => {
+            for param in params {
+                normalize_named_type_free(param, enums, protocols);
+            }
+            normalize_named_type_free(return_type, enums, protocols);
         }
         _ => {}
     }
@@ -1294,6 +1367,14 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
         module.functions.push(lowerer.finish());
     }
 
+    loop {
+        let pending = std::mem::take(&mut *signatures.closure_functions.borrow_mut());
+        if pending.is_empty() {
+            break;
+        }
+        module.functions.extend(pending);
+    }
+
     for definition in signatures.instantiated_structs.borrow().iter() {
         if !module
             .structs
@@ -1314,6 +1395,16 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
         }
     }
 
+    for definition in signatures.closure_structs.borrow().iter() {
+        if !module
+            .structs
+            .iter()
+            .any(|existing| existing.name == definition.name)
+        {
+            module.structs.push(definition.clone());
+        }
+    }
+
     if errors.is_empty() {
         Ok(module)
     } else {
@@ -1321,12 +1412,12 @@ pub fn lower_program(program: &Program) -> Result<Module, Vec<LowerError>> {
     }
 }
 
-fn lower_function(
+fn lower_function<'sig>(
     name: &str,
     decl: &FunctionDecl,
-    signatures: &Signatures,
+    signatures: &'sig Signatures,
     infer_return: bool,
-    errors: &mut Vec<LowerError>,
+    errors: &'sig mut Vec<LowerError>,
 ) -> Function {
     let mut lowerer = FunctionLowerer::new_with_bindings(
         name,
@@ -1348,10 +1439,22 @@ struct LoopContext {
     result_ty: MirType,
 }
 
-struct FunctionLowerer<'a> {
+#[derive(Clone, Copy)]
+enum LowerBody<'ast> {
+    Block(&'ast Block),
+    Expr(&'ast Expr),
+}
+
+#[derive(Debug, Clone)]
+struct CaptureBinding {
+    place: Place,
+    ty: MirType,
+}
+
+struct FunctionLowerer<'sig, 'ast> {
     name: String,
     is_public: bool,
-    body: &'a Block,
+    body: LowerBody<'ast>,
     return_ty: MirType,
     params: Vec<LocalId>,
     locals: Vec<LocalDecl>,
@@ -1359,25 +1462,26 @@ struct FunctionLowerer<'a> {
     current: BlockId,
     scopes: Vec<HashMap<String, LocalId>>,
     loops: Vec<LoopContext>,
-    signatures: &'a Signatures,
+    captures: HashMap<String, CaptureBinding>,
+    signatures: &'sig Signatures,
     infer_return: bool,
     bindings: HashMap<String, MirType>,
-    errors: &'a mut Vec<LowerError>,
+    errors: &'sig mut Vec<LowerError>,
 }
 
-impl<'a> FunctionLowerer<'a> {
+impl<'sig, 'ast> FunctionLowerer<'sig, 'ast> {
     fn new_with_bindings(
         name: &str,
-        decl: &'a FunctionDecl,
-        signatures: &'a Signatures,
+        decl: &'ast FunctionDecl,
+        signatures: &'sig Signatures,
         infer_return: bool,
-        errors: &'a mut Vec<LowerError>,
+        errors: &'sig mut Vec<LowerError>,
         bindings: HashMap<String, MirType>,
     ) -> Self {
         let mut this = Self {
             name: name.to_string(),
             is_public: decl.is_pub,
-            body: &decl.body,
+            body: LowerBody::Block(&decl.body),
             return_ty: decl.return_type.as_ref().map_or(MirType::Unit, |ty| {
                 signatures.resolve_type_bound(ty, &bindings)
             }),
@@ -1390,6 +1494,7 @@ impl<'a> FunctionLowerer<'a> {
             current: 0,
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
+            captures: HashMap::new(),
             signatures,
             infer_return,
             bindings,
@@ -1407,12 +1512,61 @@ impl<'a> FunctionLowerer<'a> {
         this
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn new_lambda(
+        name: &str,
+        params: &'ast [Param],
+        param_types: Vec<MirType>,
+        body: &'ast Expr,
+        return_ty: MirType,
+        env_ty: MirType,
+        capture_types: Vec<(String, MirType)>,
+        signatures: &'sig Signatures,
+        errors: &'sig mut Vec<LowerError>,
+    ) -> Self {
+        let mut this = Self {
+            name: name.to_string(),
+            is_public: false,
+            body: LowerBody::Expr(body),
+            return_ty,
+            params: Vec::new(),
+            locals: Vec::new(),
+            blocks: vec![BasicBlock {
+                statements: Vec::new(),
+                terminator: None,
+            }],
+            current: 0,
+            scopes: vec![HashMap::new()],
+            loops: Vec::new(),
+            captures: HashMap::new(),
+            signatures,
+            infer_return: false,
+            bindings: HashMap::new(),
+            errors,
+        };
+
+        let env_local = this.new_local("__env", env_ty, false);
+        this.locals[env_local].is_param = true;
+        this.params.push(env_local);
+        for (param, ty) in params.iter().zip(param_types) {
+            let local = this.new_local(param.name.name.clone(), ty, false);
+            this.locals[local].is_param = true;
+            this.params.push(local);
+            this.declare(&param.name.name, local);
+        }
+        for (capture_name, ty) in capture_types {
+            let place = Place::local(env_local).deref().field(capture_name.clone());
+            this.captures
+                .insert(capture_name, CaptureBinding { place, ty });
+        }
+        this
+    }
+
     fn resolve_bound_type(&self, ty: &TypeExpr) -> MirType {
         self.signatures.resolve_type_bound(ty, &self.bindings)
     }
 
     fn lower(&mut self) {
-        let body = self.body;
         let return_place = if self.return_ty.is_unit() {
             None
         } else {
@@ -1420,7 +1574,13 @@ impl<'a> FunctionLowerer<'a> {
             Some(Place::local(local))
         };
 
-        self.lower_block_into(body, return_place.as_ref());
+        match self.body {
+            LowerBody::Block(body) => self.lower_block_into(body, return_place.as_ref()),
+            LowerBody::Expr(expr) => match &return_place {
+                Some(place) => self.lower_expr(expr, place.clone()),
+                None => self.lower_expr_discard(expr),
+            },
+        }
 
         if !self.is_terminated() {
             let terminator = match return_place {
@@ -1543,6 +1703,351 @@ impl<'a> FunctionLowerer<'a> {
     fn temp(&mut self, name: impl Into<String>, ty: MirType) -> Place {
         let local = self.new_local(name, ty, false);
         Place::local(local)
+    }
+
+    fn capture_source(&self, name: &str) -> Option<(Place, MirType)> {
+        if let Some(local) = self.lookup_local(name) {
+            return Some((Place::local(local), self.locals[local].ty.clone()));
+        }
+        self.captures
+            .get(name)
+            .map(|binding| (binding.place.clone(), binding.ty.clone()))
+    }
+
+    fn function_value_type(&self, name: &str) -> Option<MirType> {
+        let sig = self.signatures.function_signature(name)?;
+        if !sig.type_params.is_empty() {
+            return None;
+        }
+        Some(MirType::Function {
+            params: sig.params.clone(),
+            return_type: Box::new(sig.ret.clone()),
+        })
+    }
+
+    fn ensure_fn_wrapper(&mut self, name: &str) -> Option<String> {
+        let sig = self.signatures.function_signature(name)?.clone();
+        if !sig.type_params.is_empty() {
+            return None;
+        }
+        let wrapper_name = format!("__fnref.{name}");
+        let already_queued = self.signatures.fn_wrappers.borrow().contains(name);
+        if !already_queued {
+            self.signatures
+                .fn_wrappers
+                .borrow_mut()
+                .insert(name.to_string());
+            let env_ty = MirType::Ptr {
+                inner: Box::new(MirType::Unit),
+                mutable: false,
+            };
+            let mut locals = vec![LocalDecl {
+                name: "__env".to_string(),
+                ty: env_ty,
+                mutable: false,
+                is_param: true,
+            }];
+            let mut params = vec![0usize];
+            for (index, ty) in sig.params.iter().enumerate() {
+                let local = locals.len();
+                locals.push(LocalDecl {
+                    name: format!("arg{index}"),
+                    ty: ty.clone(),
+                    mutable: false,
+                    is_param: true,
+                });
+                params.push(local);
+            }
+            let result = locals.len();
+            locals.push(LocalDecl {
+                name: "result".to_string(),
+                ty: sig.ret.clone(),
+                mutable: false,
+                is_param: false,
+            });
+            let args = (1..=sig.params.len())
+                .map(|index| Operand::Copy(Place::local(index)))
+                .collect();
+            let call = Statement::Assign {
+                span: aurora_ast::Span::default(),
+                place: Place::local(result),
+                value: Rvalue::Call {
+                    callee: Callee::Function(name.to_string()),
+                    args,
+                },
+            };
+            let terminator = if sig.ret.is_unit() {
+                Terminator::Return(None)
+            } else {
+                Terminator::Return(Some(Operand::Copy(Place::local(result))))
+            };
+            self.signatures
+                .closure_functions
+                .borrow_mut()
+                .push(Function {
+                    name: wrapper_name.clone(),
+                    params,
+                    return_ty: sig.ret.clone(),
+                    locals,
+                    blocks: vec![BasicBlock {
+                        statements: vec![call],
+                        terminator: Some(terminator),
+                    }],
+                    entry: 0,
+                    is_public: false,
+                });
+        }
+        Some(wrapper_name)
+    }
+
+    fn lower_function_value(&mut self, span: aurora_ast::Span, name: &str, dest: Place) {
+        let Some(wrapper) = self.ensure_fn_wrapper(name) else {
+            self.error(
+                span,
+                format!("function `{name}` cannot be used as a value in MIR"),
+            );
+            return;
+        };
+        self.assign(
+            span,
+            dest,
+            Rvalue::Closure {
+                function: wrapper,
+                env_struct: None,
+                captures: Vec::new(),
+            },
+        );
+    }
+
+    fn resolve_lambda_params(&self, params: &[Param], expected: Option<&MirType>) -> Vec<MirType> {
+        let expected_params = match expected {
+            Some(MirType::Function {
+                params: expected, ..
+            }) if expected.len() == params.len() => Some(expected.as_slice()),
+            _ => None,
+        };
+        params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| {
+                let ty = self.resolve_bound_type(&param.type_annotation);
+                if ty == MirType::Unknown {
+                    expected_params
+                        .and_then(|expected| expected.get(index))
+                        .filter(|ty| **ty != MirType::Unknown)
+                        .cloned()
+                        .unwrap_or_else(MirType::i64)
+                } else {
+                    ty
+                }
+            })
+            .collect()
+    }
+
+    fn infer_expr_type(&mut self, expr: &Expr) -> MirType {
+        match &expr.kind {
+            ExprKind::Block(block) | ExprKind::RawBlock(block) => self.infer_block_type(block),
+            _ => self.type_of_expr(expr),
+        }
+    }
+
+    fn infer_block_type(&mut self, block: &Block) -> MirType {
+        self.push_scope();
+        let count = block.statements.len();
+        let mut last = MirType::Unit;
+        for (index, stmt) in block.statements.iter().enumerate() {
+            let is_last = index + 1 == count;
+            match &stmt.kind {
+                StmtKind::Let {
+                    name,
+                    type_annotation,
+                    initializer,
+                    is_mutable,
+                } => {
+                    let ty = if let Some(annotation) = type_annotation {
+                        self.resolve_bound_type(annotation)
+                    } else {
+                        initializer
+                            .as_ref()
+                            .map_or(MirType::Unit, |expr| self.infer_expr_type(expr))
+                    };
+                    let local = self.new_local(name.name.clone(), ty, *is_mutable);
+                    self.declare(&name.name, local);
+                }
+                StmtKind::Const {
+                    name,
+                    type_annotation,
+                    initializer,
+                } => {
+                    let ty = if let Some(annotation) = type_annotation {
+                        self.resolve_bound_type(annotation)
+                    } else {
+                        self.infer_expr_type(initializer)
+                    };
+                    let local = self.new_local(name.name.clone(), ty, false);
+                    self.declare(&name.name, local);
+                }
+                StmtKind::Expr(expr) => {
+                    let ty = self.infer_expr_type(expr);
+                    if is_last {
+                        last = ty;
+                    }
+                }
+                StmtKind::Return(_) => {
+                    if is_last {
+                        last = MirType::Never;
+                    }
+                }
+                StmtKind::Item(_) => {}
+            }
+        }
+        self.pop_scope();
+        last
+    }
+
+    fn lambda_capture_types(&self, params: &[Param], body: &Expr) -> Vec<(String, MirType)> {
+        let mut captures = Vec::new();
+        for name in lambda_free_vars(params, body) {
+            if let Some((_, ty)) = self.capture_source(&name) {
+                captures.push((name, ty));
+            }
+        }
+        captures
+    }
+
+    fn lower_lambda(
+        &mut self,
+        span: aurora_ast::Span,
+        params: &[Param],
+        return_type: Option<&TypeExpr>,
+        body: &Expr,
+        dest: Place,
+    ) {
+        let dest_ty = self.type_of_place(&dest);
+        let expected = matches!(dest_ty, MirType::Function { .. }).then_some(dest_ty);
+        let param_types = self.resolve_lambda_params(params, expected.as_ref());
+        let capture_types = self.lambda_capture_types(params, body);
+        let id = self.signatures.next_lambda_id();
+        let lambda_name = format!("__lambda.{id}");
+        let env_struct = if capture_types.is_empty() {
+            None
+        } else {
+            let env_name = format!("__env.{id}");
+            let fields = capture_types
+                .iter()
+                .map(|(name, ty)| Field {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                })
+                .collect();
+            self.signatures
+                .closure_structs
+                .borrow_mut()
+                .push(StructDef {
+                    name: env_name.clone(),
+                    fields,
+                });
+            Some(env_name)
+        };
+        let env_ty = match &env_struct {
+            Some(name) => MirType::Ptr {
+                inner: Box::new(MirType::Struct(name.clone())),
+                mutable: false,
+            },
+            None => MirType::Ptr {
+                inner: Box::new(MirType::Unit),
+                mutable: false,
+            },
+        };
+        let explicit_ret = return_type.map(|ty| self.resolve_bound_type(ty));
+        let inferred_ret = if explicit_ret.is_none() {
+            let mut infer = FunctionLowerer::new_lambda(
+                &lambda_name,
+                params,
+                param_types.clone(),
+                body,
+                MirType::Unit,
+                env_ty.clone(),
+                capture_types.clone(),
+                self.signatures,
+                &mut *self.errors,
+            );
+            let inferred = infer.infer_expr_type(body);
+            if inferred == MirType::Unknown || inferred == MirType::Never {
+                MirType::Unit
+            } else {
+                inferred
+            }
+        } else {
+            MirType::Unit
+        };
+        let return_ty = explicit_ret.unwrap_or(inferred_ret);
+        let mut capture_operands = Vec::with_capacity(capture_types.len());
+        for (name, _) in &capture_types {
+            if let Some((place, _)) = self.capture_source(name) {
+                capture_operands.push((name.clone(), Operand::Copy(place)));
+            }
+        }
+
+        let function = {
+            let mut lambda = FunctionLowerer::new_lambda(
+                &lambda_name,
+                params,
+                param_types,
+                body,
+                return_ty,
+                env_ty,
+                capture_types,
+                self.signatures,
+                &mut *self.errors,
+            );
+            lambda.lower();
+            lambda.finish()
+        };
+        self.signatures
+            .closure_functions
+            .borrow_mut()
+            .push(function);
+        self.assign(
+            span,
+            dest,
+            Rvalue::Closure {
+                function: lambda_name,
+                env_struct,
+                captures: capture_operands,
+            },
+        );
+    }
+
+    fn lower_indirect_call(
+        &mut self,
+        span: aurora_ast::Span,
+        callee_expr: &Expr,
+        args: &[CallArg],
+        dest: Place,
+    ) {
+        let closure_ty = self.type_of_expr(callee_expr);
+        let expected_params = match &closure_ty {
+            MirType::Function { params, .. } => params.clone(),
+            _ => Vec::new(),
+        };
+        let closure = self.lower_operand(callee_expr, closure_ty);
+        let mut operands = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            let expected = expected_params
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| self.type_of_expr(&arg.value));
+            operands.push(self.lower_operand(&arg.value, expected));
+        }
+        self.assign(
+            span,
+            dest,
+            Rvalue::Call {
+                callee: Callee::Indirect(closure),
+                args: operands,
+            },
+        );
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) {
@@ -1683,6 +2188,10 @@ impl<'a> FunctionLowerer<'a> {
             ExprKind::Variable(name) => {
                 if let Some(local) = self.lookup_local(&name.name) {
                     self.assign_use(expr.span, dest, Operand::Copy(Place::local(local)));
+                } else if let Some(binding) = self.captures.get(&name.name).cloned() {
+                    self.assign_use(expr.span, dest, Operand::Copy(binding.place));
+                } else if self.function_value_type(&name.name).is_some() {
+                    self.lower_function_value(expr.span, &name.name, dest);
                 } else {
                     self.error(expr.span, format!("unknown local `{}`", name.name));
                 }
@@ -1709,16 +2218,19 @@ impl<'a> FunctionLowerer<'a> {
                         },
                     );
                 } else {
-                    self.error(
-                        expr.span,
-                        format!(
-                            "`{}` is not a value in this context",
-                            path.iter()
-                                .map(|part| part.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(".")
-                        ),
-                    );
+                    let joined = path
+                        .iter()
+                        .map(|part| part.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if self.function_value_type(&joined).is_some() {
+                        self.lower_function_value(expr.span, &joined, dest);
+                    } else {
+                        self.error(
+                            expr.span,
+                            format!("`{joined}` is not a value in this context"),
+                        );
+                    }
                 }
             }
             ExprKind::Binary { op, left, right } => {
@@ -1833,8 +2345,12 @@ impl<'a> FunctionLowerer<'a> {
                     .map(|expr| self.lower_operand(expr, self.return_ty.clone()));
                 self.terminate(Terminator::Return(operand));
             }
-            ExprKind::Lambda { .. } => {
-                self.error(expr.span, "lambda lowering is not implemented yet");
+            ExprKind::Lambda {
+                params,
+                return_type,
+                body,
+            } => {
+                self.lower_lambda(expr.span, params, return_type.as_ref(), body, dest);
             }
             ExprKind::Range {
                 start,
@@ -2405,7 +2921,11 @@ impl<'a> FunctionLowerer<'a> {
             PatternKind::Or(patterns) => {
                 let mut combined: Option<Operand> = None;
                 for subpattern in patterns {
-                    let test = self.lower_pattern_test(span, place, subpattern)?;
+                    let Some(test) = self.lower_pattern_test(span, place, subpattern) else {
+                        // An irrefutable branch makes the whole or-pattern
+                        // irrefutable rather than aborting the loop.
+                        return None;
+                    };
                     combined = Some(match combined {
                         Some(current) => self.lower_bool_binary(span, BinOp::BitOr, current, test),
                         None => test,
@@ -2543,6 +3063,11 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn lower_for(&mut self, expr: &Expr, pattern: &Pattern, iter: &Expr, body: &Block) {
+        let iter_ty = self.type_of_expr(iter);
+        if let MirType::Array { element, size } = iter_ty.clone() {
+            self.lower_for_array(expr, pattern, iter, body, iter_ty, *element, size);
+            return;
+        }
         let ExprKind::Range {
             start,
             end,
@@ -2551,7 +3076,7 @@ impl<'a> FunctionLowerer<'a> {
         else {
             self.error(
                 iter.span,
-                "only range iteration is supported by MIR lowering for now",
+                "only range and array iteration are supported by MIR lowering for now",
             );
             return;
         };
@@ -2640,6 +3165,134 @@ impl<'a> FunctionLowerer<'a> {
             Rvalue::Binary {
                 op: BinOp::Add,
                 left: Operand::local(variable),
+                right: Operand::Const(Constant::Int(1)),
+            },
+        );
+        self.goto(condition_block);
+
+        self.current = exit_block;
+        self.pop_scope();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for_array(
+        &mut self,
+        expr: &Expr,
+        pattern: &Pattern,
+        iter: &Expr,
+        body: &Block,
+        iter_ty: MirType,
+        element_ty: MirType,
+        size: Option<usize>,
+    ) {
+        let array_operand = self.lower_operand(iter, iter_ty.clone());
+        self.push_scope();
+        let array_local = self.new_local("for_iter", iter_ty, false);
+        self.assign(
+            iter.span,
+            Place::local(array_local),
+            Rvalue::Use(array_operand),
+        );
+
+        let length_local = if size.is_none() {
+            let len = self.new_local("for_len", MirType::i64(), false);
+            self.assign(
+                iter.span,
+                Place::local(len),
+                Rvalue::Call {
+                    callee: Callee::Function("len".to_string()),
+                    args: vec![Operand::local(array_local)],
+                },
+            );
+            Some(len)
+        } else {
+            None
+        };
+
+        let index_local = self.new_local("for_index", MirType::i64(), true);
+        self.assign(
+            expr.span,
+            Place::local(index_local),
+            Rvalue::Use(Operand::Const(Constant::Int(0))),
+        );
+
+        let condition_block = self.new_block();
+        let body_block = self.new_block();
+        let increment_block = self.new_block();
+        let exit_block = self.new_block();
+
+        self.goto(condition_block);
+        self.current = condition_block;
+        let condition_local = self.new_local("for_cond", MirType::Bool, false);
+        let bound = match (size, length_local) {
+            (Some(size), _) => {
+                Operand::Const(Constant::Int(i64::try_from(size).unwrap_or(i64::MAX)))
+            }
+            (None, Some(length)) => Operand::local(length),
+            (None, None) => Operand::Const(Constant::Int(0)),
+        };
+        self.assign(
+            expr.span,
+            Place::local(condition_local),
+            Rvalue::Binary {
+                op: BinOp::Lt,
+                left: Operand::local(index_local),
+                right: bound,
+            },
+        );
+        self.terminate(Terminator::If {
+            cond: Operand::local(condition_local),
+            then_block: body_block,
+            else_block: exit_block,
+        });
+
+        self.current = body_block;
+        let element_place = if size.is_none() {
+            let element_local = self.new_local("for_elem", element_ty, false);
+            self.assign(
+                iter.span,
+                Place::local(element_local),
+                Rvalue::Call {
+                    callee: Callee::Function("array.get".to_string()),
+                    args: vec![Operand::local(array_local), Operand::local(index_local)],
+                },
+            );
+            Place::local(element_local)
+        } else {
+            Place::local(array_local).index(Operand::Copy(Place::local(index_local)))
+        };
+        let bind_block = self.new_block();
+        match self.lower_pattern_test(iter.span, &element_place, pattern) {
+            Some(condition) => {
+                self.terminate(Terminator::If {
+                    cond: condition,
+                    then_block: bind_block,
+                    else_block: increment_block,
+                });
+            }
+            None => {
+                self.goto(bind_block);
+            }
+        }
+        self.current = bind_block;
+        self.loops.push(LoopContext {
+            continue_block: increment_block,
+            break_block: exit_block,
+            result: None,
+            result_ty: MirType::Unit,
+        });
+        self.bind_pattern(iter.span, &element_place, pattern);
+        self.lower_block_into(body, None);
+        self.loops.pop();
+        self.goto(increment_block);
+
+        self.current = increment_block;
+        self.assign(
+            expr.span,
+            Place::local(index_local),
+            Rvalue::Binary {
+                op: BinOp::Add,
+                left: Operand::local(index_local),
                 right: Operand::Const(Constant::Int(1)),
             },
         );
@@ -2830,6 +3483,18 @@ impl<'a> FunctionLowerer<'a> {
             .iter()
             .map(|arg| self.type_of_expr(&arg.value))
             .collect();
+
+        if let ExprKind::Variable(name) = &target.kind {
+            if self.lookup_local(&name.name).is_some() || self.captures.contains_key(&name.name) {
+                self.lower_indirect_call(expr.span, target, args, dest);
+                return;
+            }
+        } else if expr_path_parts(target).is_none()
+            && matches!(self.type_of_expr(target), MirType::Function { .. })
+        {
+            self.lower_indirect_call(expr.span, target, args, dest);
+            return;
+        }
 
         let (callee, expected_params) = if let ExprKind::MemberAccess { object, member } =
             &target.kind
@@ -3235,7 +3900,13 @@ impl<'a> FunctionLowerer<'a> {
 
     fn lower_place(&mut self, expr: &Expr) -> Option<Place> {
         match &expr.kind {
-            ExprKind::Variable(name) => self.lookup_local(&name.name).map(Place::local),
+            ExprKind::Variable(name) => {
+                self.lookup_local(&name.name).map(Place::local).or_else(|| {
+                    self.captures
+                        .get(&name.name)
+                        .map(|binding| binding.place.clone())
+                })
+            }
             ExprKind::MemberAccess { object, member } => {
                 let base = self.lower_place_or_temp(object);
                 Some(base.field(member.name.clone()))
@@ -3306,6 +3977,14 @@ impl<'a> FunctionLowerer<'a> {
                     MirType::Array { element, .. } => (**element).clone(),
                     MirType::Ptr { inner, .. } => (**inner).clone(),
                     MirType::String => MirType::Char,
+                    MirType::Tuple(items) => match index {
+                        Operand::Const(Constant::Int(i)) => usize::try_from(*i)
+                            .ok()
+                            .and_then(|index| items.get(index))
+                            .cloned()
+                            .unwrap_or(MirType::Unknown),
+                        _ => MirType::Unknown,
+                    },
                     MirType::Enum(_) => match (&variant, index) {
                         (Some((enum_name, variant_name)), Operand::Const(Constant::Int(i))) => {
                             usize::try_from(*i)
@@ -3334,12 +4013,25 @@ impl<'a> FunctionLowerer<'a> {
             ExprKind::Literal(literal) => constant_from_literal(literal).ty(),
             ExprKind::Variable(name) => self
                 .lookup_local(&name.name)
-                .map_or(MirType::Unknown, |local| self.locals[local].ty.clone()),
+                .map(|local| self.locals[local].ty.clone())
+                .or_else(|| {
+                    self.captures
+                        .get(&name.name)
+                        .map(|binding| binding.ty.clone())
+                })
+                .or_else(|| self.function_value_type(&name.name))
+                .unwrap_or(MirType::Unknown),
             ExprKind::Path(path) => {
                 if let Some((enum_name, _)) = self.resolve_enum_variant_path(path, None, None) {
                     MirType::Enum(enum_name)
                 } else {
-                    MirType::Unknown
+                    let joined = path
+                        .iter()
+                        .map(|part| part.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    self.function_value_type(&joined)
+                        .unwrap_or(MirType::Unknown)
                 }
             }
             ExprKind::Binary { op, left, right } => match op {
@@ -3381,7 +4073,45 @@ impl<'a> FunctionLowerer<'a> {
                 MirType::Unit
             }
             ExprKind::Call { callee, args } => self.type_of_call(callee, args),
-            ExprKind::TypeApply { .. } | ExprKind::Lambda { .. } => MirType::Unknown,
+            ExprKind::TypeApply { callee, .. } => self.type_of_expr(callee),
+            ExprKind::Lambda {
+                params,
+                return_type,
+                body,
+            } => {
+                let param_types = self.resolve_lambda_params(params, None);
+                let return_type = if let Some(ty) = return_type {
+                    self.resolve_bound_type(ty)
+                } else {
+                    let capture_types = self.lambda_capture_types(params, body);
+                    let env_ty = MirType::Ptr {
+                        inner: Box::new(MirType::Unit),
+                        mutable: false,
+                    };
+                    let mut errors = Vec::new();
+                    let mut infer = FunctionLowerer::new_lambda(
+                        "__lambda_infer",
+                        params,
+                        param_types.clone(),
+                        body,
+                        MirType::Unit,
+                        env_ty,
+                        capture_types,
+                        self.signatures,
+                        &mut errors,
+                    );
+                    let inferred = infer.infer_expr_type(body);
+                    if inferred == MirType::Unknown || inferred == MirType::Never {
+                        MirType::Unit
+                    } else {
+                        inferred
+                    }
+                };
+                MirType::Function {
+                    params: param_types,
+                    return_type: Box::new(return_type),
+                }
+            }
             ExprKind::MemberAccess { object, member } => {
                 self.field_type_of(&self.type_of_expr(object), &member.name)
             }
@@ -3505,6 +4235,15 @@ impl<'a> FunctionLowerer<'a> {
             .iter()
             .map(|arg| self.type_of_expr(&arg.value))
             .collect();
+
+        // Calling a closure/function value stored in a local, capture or
+        // returned by another expression.
+        if !matches!(callee.kind, ExprKind::MemberAccess { .. }) {
+            if let MirType::Function { return_type, .. } = self.type_of_expr(callee) {
+                return *return_type;
+            }
+        }
+
         let generic_return = |name: &str| -> Option<MirType> {
             let sig = self.signatures.function_signature(name)?;
             if sig.type_params.is_empty() {
@@ -3606,7 +4345,9 @@ impl<'a> FunctionLowerer<'a> {
     fn module_path(&self, expr: &Expr) -> Option<String> {
         match &expr.kind {
             ExprKind::Variable(name) => {
-                if self.lookup_local(&name.name).is_none() {
+                if self.lookup_local(&name.name).is_none()
+                    && !self.captures.contains_key(&name.name)
+                {
                     Some(name.name.clone())
                 } else {
                     None
@@ -3635,7 +4376,7 @@ impl<'a> FunctionLowerer<'a> {
     }
 }
 
-fn break_value_type_in_stmt(stmt: &Stmt, lowerer: &FunctionLowerer<'_>) -> Option<MirType> {
+fn break_value_type_in_stmt(stmt: &Stmt, lowerer: &FunctionLowerer<'_, '_>) -> Option<MirType> {
     match &stmt.kind {
         StmtKind::Expr(expr) => break_value_type_in_expr(expr, lowerer),
         StmtKind::Let { initializer, .. } => initializer
@@ -3649,7 +4390,7 @@ fn break_value_type_in_stmt(stmt: &Stmt, lowerer: &FunctionLowerer<'_>) -> Optio
     }
 }
 
-fn break_value_type_in_expr(expr: &Expr, lowerer: &FunctionLowerer<'_>) -> Option<MirType> {
+fn break_value_type_in_expr(expr: &Expr, lowerer: &FunctionLowerer<'_, '_>) -> Option<MirType> {
     match &expr.kind {
         ExprKind::Break(Some(value)) => Some(lowerer.type_of_expr(value)),
         ExprKind::Block(block) | ExprKind::RawBlock(block) => block
@@ -3675,6 +4416,200 @@ fn break_value_type_in_expr(expr: &Expr, lowerer: &FunctionLowerer<'_>) -> Optio
         // Nested loops own their breaks; all other expressions contain none.
         _ => None,
     }
+}
+
+struct FreeVarCollector {
+    scopes: Vec<HashSet<String>>,
+    seen: HashSet<String>,
+    free: Vec<String>,
+}
+
+impl FreeVarCollector {
+    fn bind(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string());
+        }
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains(name))
+    }
+
+    fn record(&mut self, name: &str) {
+        if !self.is_bound(name) && self.seen.insert(name.to_string()) {
+            self.free.push(name.to_string());
+        }
+    }
+
+    fn visit_block(&mut self, block: &Block) {
+        self.scopes.push(HashSet::new());
+        for stmt in &block.statements {
+            self.visit_stmt(stmt);
+        }
+        self.scopes.pop();
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Let {
+                name, initializer, ..
+            } => {
+                if let Some(initializer) = initializer {
+                    self.visit_expr(initializer);
+                }
+                self.bind(&name.name);
+            }
+            StmtKind::Const {
+                name, initializer, ..
+            } => {
+                self.visit_expr(initializer);
+                self.bind(&name.name);
+            }
+            StmtKind::Expr(expr) => self.visit_expr(expr),
+            StmtKind::Return(value) => {
+                if let Some(value) = value {
+                    self.visit_expr(value);
+                }
+            }
+            StmtKind::Item(_) => {}
+        }
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Literal(_) | PatternKind::Path(_) => {}
+            PatternKind::Variable(name) => self.bind(&name.name),
+            PatternKind::Tuple(patterns)
+            | PatternKind::Or(patterns)
+            | PatternKind::EnumTuple { patterns, .. } => {
+                for pattern in patterns {
+                    self.visit_pattern(pattern);
+                }
+            }
+            PatternKind::EnumStruct { fields, .. } => {
+                for (_, pattern) in fields {
+                    self.visit_pattern(pattern);
+                }
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Literal(_)
+            | ExprKind::Path(_)
+            | ExprKind::Continue
+            | ExprKind::Sizeof(_)
+            | ExprKind::Alignof(_) => {}
+            ExprKind::Variable(name) => self.record(&name.name),
+            ExprKind::Binary { left, right, .. } => {
+                self.visit_expr(left);
+                self.visit_expr(right);
+            }
+            ExprKind::Unary { operand, .. } => self.visit_expr(operand),
+            ExprKind::Assignment { target, value, .. } => {
+                self.visit_expr(target);
+                self.visit_expr(value);
+            }
+            ExprKind::Call { callee, args } => {
+                self.visit_expr(callee);
+                for arg in args {
+                    self.visit_expr(&arg.value);
+                }
+            }
+            ExprKind::TypeApply { callee, .. } => self.visit_expr(callee),
+            ExprKind::MemberAccess { object, .. } => self.visit_expr(object),
+            ExprKind::Index { target, index } => {
+                self.visit_expr(target);
+                self.visit_expr(index);
+            }
+            ExprKind::Array(items) | ExprKind::Tuple(items) => {
+                for item in items {
+                    self.visit_expr(item);
+                }
+            }
+            ExprKind::StructLiteral { fields, .. } => {
+                for (_, value) in fields {
+                    self.visit_expr(value);
+                }
+            }
+            ExprKind::Block(block) | ExprKind::RawBlock(block) => self.visit_block(block),
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit_expr(condition);
+                self.visit_block(then_branch);
+                if let Some(else_branch) = else_branch {
+                    self.visit_expr(else_branch);
+                }
+            }
+            ExprKind::Match { value, arms } => {
+                self.visit_expr(value);
+                for arm in arms {
+                    self.scopes.push(HashSet::new());
+                    self.visit_pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.visit_expr(guard);
+                    }
+                    self.visit_expr(&arm.body);
+                    self.scopes.pop();
+                }
+            }
+            ExprKind::While { condition, body } => {
+                self.visit_expr(condition);
+                self.visit_block(body);
+            }
+            ExprKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                self.visit_expr(iter);
+                self.scopes.push(HashSet::new());
+                self.visit_pattern(pattern);
+                self.visit_block(body);
+                self.scopes.pop();
+            }
+            ExprKind::Loop { body } => self.visit_block(body),
+            ExprKind::Break(value) | ExprKind::Return(value) => {
+                if let Some(value) = value {
+                    self.visit_expr(value);
+                }
+            }
+            ExprKind::Lambda { params, body, .. } => {
+                self.scopes.push(HashSet::new());
+                for param in params {
+                    self.bind(&param.name.name);
+                }
+                self.visit_expr(body);
+                self.scopes.pop();
+            }
+            ExprKind::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    self.visit_expr(start);
+                }
+                if let Some(end) = end {
+                    self.visit_expr(end);
+                }
+            }
+            ExprKind::Cast { expr, .. } => self.visit_expr(expr),
+        }
+    }
+}
+
+fn lambda_free_vars(params: &[Param], body: &Expr) -> Vec<String> {
+    let mut collector = FreeVarCollector {
+        scopes: vec![HashSet::new()],
+        seen: HashSet::new(),
+        free: Vec::new(),
+    };
+    for param in params {
+        collector.bind(&param.name.name);
+    }
+    collector.visit_expr(body);
+    collector.free
 }
 
 fn binary_op(op: BinaryOp) -> Option<BinOp> {

@@ -360,6 +360,13 @@ def main() {
         println(reference[0])
     }
 
+    var mutable = 1
+    let writable = ref mut mutable
+    raw {
+        writable[0] = 5
+    }
+    println(mutable)
+
     raw {
         let cell: MutPtr<i64> = alloc(8)
         ptr.write_i64(cell, 7)
@@ -371,7 +378,7 @@ def main() {
     );
 
     let output = run_native(&program, "low-level-mir", true);
-    assert_eq!(output, "5\n256\n99\n7\n");
+    assert_eq!(output, "5\n256\n99\n5\n7\n");
 }
 
 #[test]
@@ -588,4 +595,89 @@ return answer
     let bytecode = run_native(&program, "script-bytecode", false);
     let mir = run_native(&program, "script-mir", true);
     assert_eq!(mir, bytecode);
+}
+
+#[test]
+fn mir_runs_array_iteration_and_destructuring() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+enum Shape {
+    Empty
+    Circle(i64)
+}
+
+def main() {
+    var total = 0
+    let numbers = [1, 2, 3]
+    for n in numbers {
+        total += n
+    }
+    let pairs = [(1, 10), (2, 20)]
+    for (a, b) in pairs {
+        total += a + b
+    }
+    let shapes = [Shape.Circle(4), Shape.Empty]
+    for Shape.Circle(radius) in shapes {
+        total += radius
+    }
+    var dynamic: [i64] = [4, 5]
+    for value in dynamic {
+        total += value
+    }
+    println(total)
+}
+",
+    );
+
+    let output = run_native(&program, "array-iter-mir", true);
+    assert_eq!(output, "52\n");
+}
+
+#[test]
+fn mir_runs_lambdas_closures_and_function_values() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping native execution test");
+        return;
+    }
+
+    let program = analyze(
+        r"
+def inc(n: i64) -> i64 {
+    n + 1
+}
+
+def main() {
+    let add = |a: i64, b: i64| -> i64 { a + b }
+    println(add(2, 3))
+    let base = 10
+    let bump = |x: i64| x + base
+    println(bump(5))
+    var acc = 0
+    let add_to = |x: i64| { acc = acc + x; acc }
+    println(add_to(4))
+    println(add_to(6))
+    let scaled: def(i64) -> i64 = |x| x * 2
+    println(scaled(21))
+    let f = inc
+    println(f(41))
+    let compose = |x: i64| { let g = |y: i64| x + y; g(1) }
+    println(compose(10))
+    let outer = 100
+    let nested = |x: i64| { let inner = |y: i64| outer + x + y; inner(2) }
+    println(nested(3))
+}
+",
+    );
+
+    let module = lower_to_mir(&program).unwrap();
+    let ir = generate_mir_ir(&module, None).unwrap();
+    assert!(ir.contains("{ ptr, ptr }"), "{ir}");
+
+    let output = run_native(&program, "lambda-mir", true);
+    assert_eq!(output, "5\n15\n4\n10\n42\n42\n11\n105\n");
 }

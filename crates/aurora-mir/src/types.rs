@@ -39,6 +39,11 @@ pub enum MirType {
     Enum(String),
     /// Protocol object (type-erased value with a runtime tag).
     Protocol(String),
+    /// Callable function value with a fixed signature.
+    Function {
+        params: Vec<MirType>,
+        return_type: Box<MirType>,
+    },
     /// The type checker could not determine a precise type.
     Unknown,
 }
@@ -160,6 +165,19 @@ impl fmt::Display for MirType {
             }
             Self::Range(inner) => write!(f, "range<{inner}>"),
             Self::Struct(name) | Self::Enum(name) | Self::Protocol(name) => write!(f, "{name}"),
+            Self::Function {
+                params,
+                return_type,
+            } => {
+                write!(f, "def(")?;
+                for (index, param) in params.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{param}")?;
+                }
+                write!(f, ") -> {return_type}")
+            }
             Self::Unknown => write!(f, "?"),
         }
     }
@@ -210,8 +228,18 @@ pub fn mir_type_from_ast(ty: &TypeExpr) -> Result<MirType, String> {
             }
             Ok(MirType::Tuple(resolved))
         }
-        TypeExprKind::Function { .. } => {
-            Err("function types are not represented in MIR yet".to_string())
+        TypeExprKind::Function {
+            params,
+            return_type,
+        } => {
+            let mut resolved = Vec::with_capacity(params.len());
+            for param in params {
+                resolved.push(mir_type_from_ast(param)?);
+            }
+            Ok(MirType::Function {
+                params: resolved,
+                return_type: Box::new(mir_type_from_ast(return_type)?),
+            })
         }
     }
 }
@@ -267,6 +295,7 @@ pub fn mir_type_from_name(name: &str) -> MirType {
         "char" => MirType::Char,
         "string" => MirType::String,
         "unit" => MirType::Unit,
+        "auto" => MirType::Unknown,
         other => MirType::Struct(other.to_string()),
     }
 }

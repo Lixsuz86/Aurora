@@ -159,8 +159,8 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 - [x] Fonksiyon/metot/modül çağrıları.
 - [x] Struct, enum, tuple, array, range aggregate'leri ve `ref`.
 - [x] `match`: literal/wildcard/varyant desenleri, guard'lar ve binding'ler.
-- [ ] Lambda indirgemesi.
-- [ ] Dizi iterasyonu ve destructuring.
+- [x] Lambda/closure indirgemesi ve fonksiyon değerleri.
+- [x] Dizi iterasyonu ve destructuring.
 
 ### P1.3 MIR → LLVM
 - [x] Skaler MIR→LLVM IR indirgemesi (iN, f32/f64, bool, char, string,
@@ -179,9 +179,9 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   `arr[i]` okuma/yazma.
 - [x] Generic fonksiyon monomorfizasyonu (açık/kapalı tip argümanı, manglama).
 - [x] Generic struct ve generic `extend` metot monomorfizasyonu.
-- [ ] Generic enum monomorfizasyonu.
-- [ ] Protokol nesneleri ve dinamik dispatch.
-- [ ] MIR `mem2reg` ve temel sadeleştirmeler.
+- [x] Generic enum monomorfizasyonu ve generic enum desenleri.
+- [x] Protokol nesneleri ve dinamik dispatch.
+- [x] MIR `mem2reg` ve temel sadeleştirmeler (`simplify`, `Rvalue::Phi`).
 
 ### P2 — Kendi x86-64 backend'i
 - [ ] Aynı MIR üzerinden instruction selection.

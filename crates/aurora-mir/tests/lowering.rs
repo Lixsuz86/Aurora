@@ -283,6 +283,117 @@ def main() {
 }
 
 #[test]
+fn lowers_array_iteration_and_destructuring() {
+    let module = lower_ok(
+        r"
+enum Shape {
+    Empty
+    Circle(i64)
+}
+
+def main() {
+    var total = 0
+    let numbers = [1, 2, 3]
+    for n in numbers {
+        total += n
+    }
+    let pairs = [(1, 10), (2, 20)]
+    for (a, b) in pairs {
+        total += a + b
+    }
+    let shapes = [Shape.Circle(4), Shape.Empty]
+    for Shape.Circle(radius) in shapes {
+        total += radius
+    }
+    var dynamic: [i64] = [4, 5]
+    for value in dynamic {
+        total += value
+    }
+    println(total)
+}
+",
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("call len("), "{text}");
+    assert!(text.contains("call array.get("), "{text}");
+
+    let main = module.function("main").expect("main should be lowered");
+    let a = main
+        .locals
+        .iter()
+        .find(|local| local.name == "a")
+        .expect("tuple destructuring binding");
+    assert_eq!(a.ty, MirType::i64());
+}
+
+#[test]
+fn lowers_lambdas_closures_and_destructuring() {
+    let module = lower_ok(
+        r"
+def inc(n: i64) -> i64 {
+    n + 1
+}
+
+def main() {
+    let add = |a: i64, b: i64| -> i64 { a + b }
+    println(add(2, 3))
+    let base = 10
+    let bump = |x: i64| x + base
+    println(bump(5))
+    var acc = 0
+    let add_to = |x: i64| { acc = acc + x; acc }
+    println(add_to(4))
+    println(add_to(6))
+    let scaled: def(i64) -> i64 = |x| x * 2
+    println(scaled(21))
+    let f = inc
+    println(f(41))
+    let compose = |x: i64| { let g = |y: i64| x + y; g(1) }
+    println(compose(10))
+    let outer = 100
+    let nested = |x: i64| { let inner = |y: i64| outer + x + y; inner(2) }
+    println(nested(3))
+}
+",
+    );
+
+    let names = module
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"__fnref.inc"), "{names:?}");
+    assert!(
+        names.iter().any(|name| name.starts_with("__lambda.")),
+        "{names:?}"
+    );
+    assert!(module
+        .structs
+        .iter()
+        .any(|item| item.name.starts_with("__env.")));
+
+    let text = print_module(&module);
+    assert!(text.contains("closure __fnref.inc"), "{text}");
+    assert!(text.contains("__env."), "{text}");
+
+    let main = module.function("main").expect("main should be lowered");
+    let lambda_ty = main
+        .locals
+        .iter()
+        .find(|local| local.name == "scaled")
+        .map(|local| local.ty.clone())
+        .expect("scaled local");
+    assert_eq!(
+        lambda_ty,
+        MirType::Function {
+            params: vec![MirType::i64()],
+            return_type: Box::new(MirType::i64()),
+        }
+    );
+}
+
+#[test]
 fn reports_break_outside_loop() {
     let program = parse(
         r"

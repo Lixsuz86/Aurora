@@ -6,8 +6,8 @@
 //! they occur.
 
 use crate::mir::{
-    AggregateKind, BinOp, BlockId, Function, Module, Operand, Place, Projection, Rvalue, Statement,
-    Terminator, UnOp,
+    AggregateKind, BinOp, BlockId, Callee, Function, Module, Operand, Place, Projection, Rvalue,
+    Statement, Terminator, UnOp,
 };
 use crate::types::MirType;
 use std::fmt;
@@ -317,6 +317,14 @@ fn check_place(
                     MirType::Array { element, .. } => (**element).clone(),
                     MirType::Ptr { inner, .. } => (**inner).clone(),
                     MirType::String => MirType::Char,
+                    MirType::Tuple(items) => match index {
+                        Operand::Const(crate::mir::Constant::Int(i)) => usize::try_from(*i)
+                            .ok()
+                            .and_then(|i| items.get(i))
+                            .cloned()
+                            .unwrap_or(MirType::Unknown),
+                        _ => MirType::Unknown,
+                    },
                     MirType::Enum(_) => match (&variant, index) {
                         (
                             Some((enum_name, variant_name)),
@@ -423,11 +431,51 @@ fn check_rvalue(
                 },
             }
         }
-        Rvalue::Call { args, .. } => {
+        Rvalue::Call { callee, args } => {
+            if let Callee::Method { receiver, .. } = callee {
+                check_operand(function, module, receiver, block, errors);
+            }
+            if let Callee::Indirect(callee) = callee {
+                check_operand(function, module, callee, block, errors);
+            }
             for arg in args {
                 check_operand(function, module, arg, block, errors);
             }
             MirType::Unknown
+        }
+        Rvalue::Phi(edges) => {
+            if let Some((pred, _)) = edges.first() {
+                if *pred >= function.blocks.len() {
+                    errors.push(MirError {
+                        function: Some(function.name.clone()),
+                        block: Some(block),
+                        message: format!("phi references missing predecessor block bb{pred}"),
+                    });
+                }
+            }
+            let mut ty = MirType::Unknown;
+            for (pred, operand) in edges {
+                if *pred >= function.blocks.len() {
+                    errors.push(MirError {
+                        function: Some(function.name.clone()),
+                        block: Some(block),
+                        message: format!("phi references missing predecessor block bb{pred}"),
+                    });
+                }
+                let operand_ty = check_operand(function, module, operand, block, errors);
+                if ty == MirType::Unknown {
+                    ty = operand_ty;
+                } else if !compatible(&ty, &operand_ty) {
+                    errors.push(MirError {
+                        function: Some(function.name.clone()),
+                        block: Some(block),
+                        message: format!(
+                            "phi operand from bb{pred} has type `{operand_ty}`, expected `{ty}`"
+                        ),
+                    });
+                }
+            }
+            ty
         }
         Rvalue::Cast { operand, target } => {
             check_operand(function, module, operand, block, errors);
@@ -546,6 +594,12 @@ fn check_rvalue(
             }
             target.clone()
         }
+        Rvalue::Closure { captures, .. } => {
+            for (_, operand) in captures {
+                check_operand(function, module, operand, block, errors);
+            }
+            MirType::Unknown
+        }
         Rvalue::SizeOf(_) | Rvalue::AlignOf(_) => MirType::Int {
             signed: false,
             bits: 64,
@@ -580,6 +634,23 @@ fn compatible(expected: &MirType, found: &MirType) -> bool {
             },
             MirType::Array { element: found, .. },
         ) => compatible(expected, found),
+        (
+            MirType::Function {
+                params: expected_params,
+                return_type: expected_return,
+            },
+            MirType::Function {
+                params: found_params,
+                return_type: found_return,
+            },
+        ) => {
+            expected_params.len() == found_params.len()
+                && expected_params
+                    .iter()
+                    .zip(found_params)
+                    .all(|(expected, found)| compatible(expected, found))
+                && compatible(expected_return, found_return)
+        }
         (MirType::Tuple(expected), MirType::Tuple(found)) => {
             expected.len() == found.len()
                 && expected

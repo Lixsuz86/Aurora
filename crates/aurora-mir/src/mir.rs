@@ -337,6 +337,17 @@ pub enum Rvalue {
         operand: Operand,
         target: MirType,
     },
+    Phi(Vec<(BlockId, Operand)>),
+    /// Creates a callable closure value `{ fn, env }`.
+    ///
+    /// `env_struct` is `Some` when the closure captures values; the captured
+    /// operands are stored in a heap-allocated env struct of that name. When
+    /// `env_struct` is `None`, the function is invoked with a null env pointer.
+    Closure {
+        function: String,
+        env_struct: Option<String>,
+        captures: Vec<(String, Operand)>,
+    },
     SizeOf(MirType),
     AlignOf(MirType),
 }
@@ -431,6 +442,8 @@ pub enum Callee {
     Function(String),
     /// A method call on a receiver value.
     Method { receiver: Operand, name: String },
+    /// An indirect call through a function value (closure or function pointer).
+    Indirect(Operand),
     /// A compiler intrinsic such as `mem.copy`.
     Intrinsic(String),
 }

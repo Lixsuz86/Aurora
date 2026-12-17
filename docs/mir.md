@@ -45,9 +45,14 @@ Place
   local + projections (.field, [index], .*)
 ```
 
-MIR başlangıçta **slot tabanlıdır**: SSA/phi yoktur. Her atama bir `Place`'e
-yazar, her okuma `Operand::Copy` ile kopyalar. `mem2reg` benzeri bir geçiş
-temsil oturduktan sonra eklenebilir.
+MIR başlangıçta **slot tabanlıdır**: her atama bir `Place`'e yazar, her okuma
+`Operand::Copy` ile kopyalar. `aurora_mir::optimize_module` bu temsili
+sadeleştirir (bkz. [Optimizasyonlar](#optimizasyonlar)):
+`mem2reg` uygun local'ları `__ssa.<local>.<n>` SSA değerlerine dönüştürür ve
+birleşme noktalarına `Rvalue::Phi(edges)` atamaları ekler; `simplify` kopya
+yayma ve ölü atama elemesi yapar. `Rvalue::Phi` kenarı `(önceki_blok, değer)`
+çiftidir; LLVM indirgemesi değeri her önceki bloğun terminator'ünden önce phi
+hedefinin slotuna yazar, böylece geri kenarlar blok sırasından bağımsızdır.
 
 ## İndirgeme kapsamı (P1 ilk dilim)
 
@@ -68,12 +73,23 @@ temsil oturduktan sonra eklenebilir.
 - `match`: literal, wildcard, değişken bağlama, tuple/struct enum
   varyantları ve guard'lar. Enum etiketi `Discriminant`, varyant payload'ı
   `Downcast` projeksiyonu ile okunur.
+- lambda'lar / closure'lar: yakalanan değişkenler `__env.<id>` struct'ında
+  taşınır, closure değeri `{ fn_ptr, env_ptr }` çiftidir; çağrılar `env`
+  pointer'ını gizli ilk argüman olarak geçirir.
+- dizi iterasyonu ve destructuring: `for x in dizi`, `for (a, b) in çiftler`
+  ve enum/tuple desenli `for` döngüleri `len` + `array.get` çağrılarına
+  indirgenir; sayısal range `for`'u ayrı hızlı yoldur.
+- protokol nesneleri `WrapProtocol` / `UnwrapProtocol` / `ProtocolTag` ile
+  temsil edilir; `protocol` çağrıları çalışma zamanı etikete göre dinamik
+  dispatch edilir.
+- generic enum'lar `Option$i64` gibi manglanmış adlarla talep üzerine
+  örneklenir; varyant kurulumları ve generic enum desenleri bu örneğe
+  yönlendirilir.
 
 Henüz indirgenmeyenler açık `LowerError` üretir:
 
-- lambda'lar
 - string literal desenleri
-- dizi/destructuring tabanlı `for` (yalnızca range destekleniyor)
+- brace-form enum kurulumlarının ifade bağlamında bazı biçimleri
 
 ## Doğrulayıcı
 
@@ -170,17 +186,49 @@ Generic struct'lar da `Point$i64` gibi manglanmış adlarla talep üzerine
 ifadeleri ve `Point(x: ...)` literalleri bu örneğe yönlendirilir; anotasyon
 yoksa alan değerlerinden tip argümanları çıkarılır. Generic `extend` blokları
 `Point$i64.first` gibi alıcı örneğine özel metot fonksiyonları üretir.
-Generic enum instansiyasyonu henüz yoktur.
+Generic enum instansiyasyonu aynı mekanizmayla çalışır: `Option<i64>` tipi ve
+`Option.Some(x)` gibi kurulumlar `Option$i64` örneğine yönlendirilir, desenler
+ve `match` kolları da manglanmış enum tanımını kullanır.
+
+Lambda'lar `__env.<id>` struct'ı ve `__fnref.<ad>` thunk'ı üretir: thunk
+yakalanan ortam pointer'ını ilk gizli parametre olarak alır, closure değeri
+LLVM'de `{ ptr, ptr }` olarak taşınır ve dolaylı çağrılar bu kilitli fonksiyon
+değerini `Callee::Indirect` üzerinden çağırır. Fonksiyon değerleri ve
+metot referansları aynı gösterimi paylaşır.
+
+`protocol` nesneleri iki alanlı bir değer olarak taşınır: uygulayıcı tipin
+pozitif etiketi (`i64`) ve değerin heap'e kutulanmış pointer'ı. `extend` ile
+protokolü karşılayan tiplerin listesi çağrı yerinde bilinir; protokol metodu
+çağrısı `ProtocolTag` etiketini uygulayıcı etiketleriyle karşılaştıran bir
+zincire indirgenir, eşleşen kolda `UnwrapProtocol` değeri hedef tipe açar ve
+somut metodu doğrudan çağırır.
+
+## Optimizasyonlar
+
+`aurora_mir::optimize_module` her MIR fonksiyonuna iki geçiş uygular:
+
+- **`mem2reg`**: adres alınmamış, projeksiyonsuz ve skaler tipli local'ları
+  SSA'ya yakın biçime çevirir. Uygun local'lar `__ssa.<local>.<sayaç>`
+  local'larına ayrılır, birleşme noktalarına `Rvalue::Phi` atamaları eklenir
+  ve projeksiyon index operand'ları da yeniden yazılır. Parametreler, adresi
+  alınan local'lar, `Unit`/`Never`/`Unknown` tipleri ve `__ssa.`/`__phi.`
+  adlı geçici local'lar kapsam dışıdır; içinde `Phi` bulunan fonksiyonlarda
+  geçiş tekrar çalıştırılmaz.
+- **`simplify`**: blok içi kopya yayma ve saf ölü atama elemesi. Adresi alınan
+  local'larda kopya yayma ve ölü atama silme güvenlik için engellenir.
+
+`lower_to_mir` optimizasyonları uygulayıp ardından `verify_module` çağırır.
+Native MIR hattı optimize edilmiş MIR'i kullanır; VM tarafı kendi bytecode
+yolunu korur.
 
 ## Sonraki adım
 
-P1'in devamı:
+P1 tamamlandı. Sonraki adımlar:
 
-1. Lambda ve dizi iterasyonu indirgemesi.
-2. Generic enum monomorfizasyonu ve generic enum desenleri.
-3. Protokol nesneleri ve dinamik dispatch.
-4. MIR sabit/ölü kod sadeleştirmeleri ve `mem2reg`.
-5. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi.
+1. `--backend mir` yolunu varsayılan yapmadan önce kapsam paritesi ve
+   bilinen front-end/VM farklarının kapatılması.
+2. P2: kendi x86-64 backend'i aynı MIR üzerinden instruction selection,
+   register allocation ve object/linker entegrasyonu.
 
-Kendi x86-64 backend'i (P2), MIR oturduktan sonra aynı temsil üzerinden
+Kendi x86-64 backend'i (P2), MIR oturduğu için aynı temsil üzerinden
 başlayacaktır.

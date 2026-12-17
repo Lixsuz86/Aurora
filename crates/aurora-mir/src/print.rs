@@ -138,6 +138,7 @@ impl fmt::Display for Rvalue {
                     Callee::Method { receiver, name } => {
                         write!(f, "call {receiver}.{name}({args})")
                     }
+                    Callee::Indirect(callee) => write!(f, "call ({callee})({args})"),
                     Callee::Intrinsic(name) => write!(f, "call intrinsic {name}({args})"),
                 }
             }
@@ -174,6 +175,31 @@ impl fmt::Display for Rvalue {
             Self::ProtocolTag(operand) => write!(f, "protocol_tag({operand})"),
             Self::UnwrapProtocol { operand, target } => {
                 write!(f, "unwrap({operand} as {target})")
+            }
+            Self::Closure {
+                function,
+                env_struct,
+                captures,
+            } => {
+                let captures = captures
+                    .iter()
+                    .map(|(name, operand)| format!("{name}: {operand}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match env_struct {
+                    Some(env) => write!(f, "closure {function}@{env} {{{captures}}}"),
+                    None => write!(f, "closure {function} {{{captures}}}"),
+                }
+            }
+            Self::Phi(edges) => {
+                write!(f, "phi [")?;
+                for (index, (pred, operand)) in edges.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "bb{pred}: {operand}")?;
+                }
+                write!(f, "]")
             }
             Self::SizeOf(ty) => write!(f, "sizeof({ty})"),
             Self::AlignOf(ty) => write!(f, "alignof({ty})"),
@@ -249,6 +275,14 @@ pub fn place_type(function: &Function, module: &Module, place: &Place) -> MirTyp
                 MirType::Array { element, .. } => (**element).clone(),
                 MirType::Ptr { inner, .. } => (**inner).clone(),
                 MirType::String => MirType::Char,
+                MirType::Tuple(items) => match index {
+                    crate::mir::Operand::Const(Constant::Int(i)) => usize::try_from(*i)
+                        .ok()
+                        .and_then(|i| items.get(i))
+                        .cloned()
+                        .unwrap_or(MirType::Unknown),
+                    _ => MirType::Unknown,
+                },
                 MirType::Enum(_) => match (&variant, index) {
                     (
                         Some((enum_name, variant_name)),

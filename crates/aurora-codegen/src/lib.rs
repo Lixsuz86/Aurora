@@ -76,7 +76,7 @@ pub fn generate_program_ir(program: &Program) -> Result<String, CodegenError> {
 ///
 /// Returns [`CodegenError::Compilation`] when lowering or verification fails.
 pub fn lower_to_mir(program: &Program) -> Result<MirModule, CodegenError> {
-    let module = aurora_mir::lower_program(program).map_err(|errors| {
+    let mut module = aurora_mir::lower_program(program).map_err(|errors| {
         let messages = errors
             .iter()
             .map(ToString::to_string)
@@ -84,6 +84,8 @@ pub fn lower_to_mir(program: &Program) -> Result<MirModule, CodegenError> {
             .join("; ");
         CodegenError::Compilation(format!("MIR lowering failed: {messages}"))
     })?;
+
+    aurora_mir::optimize_module(&mut module);
 
     aurora_mir::verify_module(&module).map_err(|errors| {
         let messages = errors
