@@ -165,6 +165,29 @@ impl Type {
             }
         }
 
+        // Functions are compatible when their parameter and return types line
+        // up. Lambdas with unannotated parameters infer `Unknown`, which
+        // coerces to and from any concrete parameter type.
+        if let (
+            Self::Function {
+                params: src_params,
+                return_type: src_return,
+                ..
+            },
+            Self::Function {
+                params: tgt_params,
+                return_type: tgt_return,
+                ..
+            },
+        ) = (self, target)
+        {
+            return src_params.len() == tgt_params.len()
+                && src_params.iter().zip(tgt_params.iter()).all(|(src, tgt)| {
+                    src.can_coerce_to(tgt) || tgt.can_coerce_to(src)
+                })
+                && src_return.can_coerce_to(tgt_return);
+        }
+
         // Structs with the same name are compatible when every field is
         // compatible. This allows partially inferred generic instantiations
         // (whose unresolved parameters are `Unknown`).
@@ -364,7 +387,7 @@ impl fmt::Display for Type {
                 is_unsafe,
             } => {
                 let unsafe_prefix = if *is_unsafe { "unsafe " } else { "" };
-                write!(f, "{unsafe_prefix}fn(")?;
+                write!(f, "{unsafe_prefix}def(")?;
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;

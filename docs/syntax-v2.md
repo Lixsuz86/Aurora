@@ -113,6 +113,7 @@ pub def greet(name: string) {
 - Parameters use `name: Type` and are comma separated. A trailing comma is
   allowed.
 - `-> Type` declares the return type. Omit it for `unit`.
+- Function types use the same spelling: `def(i64, i64) -> i64`.
 - There is no `unsafe fn`. Raw operations are written in a `raw { }` block
   (see §9).
 

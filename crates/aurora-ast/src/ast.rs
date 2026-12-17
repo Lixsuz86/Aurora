@@ -78,7 +78,7 @@ pub enum TypeExprKind {
     },
     /// Tuple type (e.g. `(i32, string)`).
     Tuple(Vec<TypeExpr>),
-    /// Function signature (e.g. `fn(i32, i32) -> bool`).
+    /// Function signature (e.g. `def(i32, i32) -> bool`).
     Function {
         params: Vec<TypeExpr>,
         return_type: Box<TypeExpr>,

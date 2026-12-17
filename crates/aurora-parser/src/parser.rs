@@ -779,7 +779,40 @@ impl Parser {
     pub fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
         let start = self.peek().span;
 
-        let mut ty = if self.match_token(&TokenKind::OpenBracket) {
+        let mut ty = if self.match_token(&TokenKind::Def) {
+            // Function type: `def(T1, T2) -> R`.
+            self.consume(
+                &TokenKind::OpenParen,
+                "expected '(' after `def` in function type",
+            )?;
+            let mut params = Vec::new();
+            while !self.check(&TokenKind::CloseParen) && !self.is_at_end() {
+                params.push(self.parse_type_expr()?);
+                if !self.match_token(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let close = self.consume(
+                &TokenKind::CloseParen,
+                "expected ')' closing function type parameters",
+            )?;
+            let return_type = if self.match_token(&TokenKind::Arrow) {
+                self.parse_type_expr()?
+            } else {
+                TypeExpr::new(
+                    TypeExprKind::Named(Ident::new("unit", close.span)),
+                    close.span,
+                )
+            };
+            let span = start.merge(return_type.span);
+            TypeExpr::new(
+                TypeExprKind::Function {
+                    params,
+                    return_type: Box::new(return_type),
+                },
+                span,
+            )
+        } else if self.match_token(&TokenKind::OpenBracket) {
             // Array / Slice: [T] or [T; N]
             let elem = self.parse_type_expr()?;
             let size = if self.match_token(&TokenKind::Semicolon) {

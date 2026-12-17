@@ -51,7 +51,8 @@ extern_fn      = "def", ident, "(", [ params ], ")", [ "->", type ] ;
 
 (* ---------- Types ---------- *)
 
-type           = "Ptr", "<", type, ">"
+type           = "def", "(", [ type, { ",", type } ], ")", [ "->", type ]
+               | "Ptr", "<", type, ">"
                | "MutPtr", "<", type, ">"
                | type_name, [ "<", type, { ",", type }, ">" ]
                | "Option", "<", type, ">"
