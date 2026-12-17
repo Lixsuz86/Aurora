@@ -706,6 +706,7 @@ impl<'a> Lexer<'a> {
             // Low-Level / Systems Keywords
             "raw" => TokenKind::Raw,
             "ref" => TokenKind::Ref,
+            "mut" => TokenKind::Mut,
             "sizeof" => TokenKind::Sizeof,
             "alignof" => TokenKind::Alignof,
             "extern" => TokenKind::Extern,
