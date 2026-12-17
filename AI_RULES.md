@@ -25,7 +25,16 @@
 
 ---
 
-## 2. Rust Kodlama Standartları
+## 1.1 Dil Sözdizimi Kuralları (v2)
+
+- Kanonik kaynak: `docs/syntax-v2.md`, `docs/grammar.ebnf`, `docs/style.md`, `docs/ai-guide.md`.
+- Yeni kodda eski sözdizimi kullanılmaz: `fn` yerine `def`, `let mut` yerine `var`, `trait` yerine `protocol`, `impl` yerine `extend`, `unsafe` yerine `raw { }`, `*const T`/`*mut T` yerine `Ptr<T>`/`MutPtr<T>`, `&value` yerine `ref value`, `*p`/`p.offset(i)` yerine `p[i]`.
+- Satır sonu ifade sonudur; noktalı virgül yazılmaz. Satır `.` veya `|>` ile başlıyorsa ifade devam eder.
+- Değer yolları tek nokta kullanır (`Shape.Circle`, `math.sqrt`); `::` yalnızca açık generic çağrıda (`identity::<i64>(1)`) bulunur.
+- Her yapı için tek yazım vardır. Emin olunmayan durumda `aurora fmt` ve `aurora check` çalıştırılır.
+- Eski dosyalar elle dönüştürülmez; `aurora migrate <path>` kullanılır ve ardından `aurora fmt` + `aurora check` ile doğrulanır.
+
+---
 
 1. **Idiomatic Rust**:
    - `unwrap()` ve `expect()` kullanımı kütüphane kodlarında **yasaktır**. Hatalar her zaman `Result<T, AuroraError>` veya ilgili crate'in hata tipiyle (`thiserror` / `miette`) yukarı fırlatılmalıdır. Sadece testlerde veya mantıksal olarak imkansız durumlarda açıklayıcı bir `expect("neden patlamayacağının açıklaması")` ile kullanılabilir.

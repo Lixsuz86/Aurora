@@ -1,0 +1,21 @@
+[package]
+name = "aurora-x64"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native x86-64 backend for Aurora typed MIR (P2)"
+
+[dependencies]
+aurora-mir = { workspace = true }
+aurora-runtime = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+aurora-ast = { workspace = true }
+aurora-lexer = { workspace = true }
+aurora-parser = { workspace = true }
+aurora-sema = { workspace = true }
+
+[lints]
+workspace = true

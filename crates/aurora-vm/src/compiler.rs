@@ -134,6 +134,56 @@ pub struct FunctionCompiler {
     types: Rc<ProgramTypes>,
 }
 
+/// Recognises `mem.<op>` and `mem.<op>::<T>` call targets.
+fn mem_intrinsic(callee: &Expr) -> Option<(String, Vec<TypeExpr>)> {
+    match &callee.kind {
+        ExprKind::MemberAccess { object, member } if is_mem_namespace(object) => {
+            Some((member.name.clone(), Vec::new()))
+        }
+        ExprKind::TypeApply { callee, type_args } if mem_intrinsic(callee).is_some() => {
+            let (op, _) = mem_intrinsic(callee)?;
+            Some((op, type_args.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn is_mem_namespace(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Variable(id) if id.name == "mem")
+}
+
+/// Recognises calls into runtime namespaces (`math.sqrt`, `str.trim`, ...).
+fn namespace_call(callee: &Expr) -> Option<(&str, &str)> {
+    const NAMESPACES: &[&str] = &[
+        "math", "str", "array", "map", "set", "channel", "time", "cpu", "bit", "ptr", "io",
+    ];
+    let ExprKind::MemberAccess { object, member } = &callee.kind else {
+        return None;
+    };
+    let ExprKind::Variable(ns) = &object.kind else {
+        return None;
+    };
+    if NAMESPACES.contains(&ns.name.as_str()) {
+        Some((ns.name.as_str(), member.name.as_str()))
+    } else {
+        None
+    }
+}
+
+/// Byte size of a primitive type expression used by `mem.alloc::<T>`.
+fn type_expr_size(ty: &TypeExpr) -> i64 {
+    match &ty.kind {
+        TypeExprKind::Named(id) => match id.name.as_str() {
+            "i8" | "u8" | "bool" => 1,
+            "i16" | "u16" => 2,
+            "i32" | "u32" | "f32" | "char" => 4,
+            "i128" | "u128" => 16,
+            _ => 8,
+        },
+        _ => 8,
+    }
+}
+
 impl FunctionCompiler {
     #[must_use]
     pub fn new(name: impl Into<String>, arity: usize, is_unsafe: bool) -> Self {
@@ -280,6 +330,26 @@ impl FunctionCompiler {
         }
     }
 
+    /// Exits a block scope while keeping the block's result value on top of the
+    /// stack. Locals live below that result, so each one is removed with a
+    /// `Swap`/`Pop` pair instead of a plain `Pop`.
+    pub fn end_scope_preserving_value(&mut self, line: usize) {
+        self.scope_depth -= 1;
+        let mut locals_to_pop = 0;
+        while let Some(top) = self.locals.last() {
+            if top.depth > self.scope_depth {
+                self.locals.pop();
+                locals_to_pop += 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..locals_to_pop {
+            self.emit_op(OpCode::Swap, line);
+            self.emit_op(OpCode::Pop, line);
+        }
+    }
+
     /// Adds a local variable to the current scope.
     pub fn add_local(
         &mut self,
@@ -307,6 +377,53 @@ impl FunctionCompiler {
             }
         }
         None
+    }
+
+    /// Compiles one of the `mem.*` intrinsics.
+    fn compile_mem_intrinsic(
+        &mut self,
+        op: &str,
+        type_args: &[TypeExpr],
+        args: &[aurora_ast::CallArg],
+        line: usize,
+    ) -> Result<(), CompileError> {
+        let global = match op {
+            "alloc" => "alloc",
+            "free" => "free",
+            "copy" => "mem::copy",
+            "fill" => "mem::fill",
+            other => {
+                return Err(CompileError::UnsupportedSyntax(format!(
+                    "unknown memory intrinsic 'mem.{other}'"
+                )))
+            }
+        };
+
+        if op == "alloc" {
+            let [count] = args else {
+                return Err(CompileError::UnsupportedSyntax(
+                    "mem.alloc expects a single element count".into(),
+                ));
+            };
+            let name_idx = self.add_constant(Value::from(global))?;
+            self.emit_op(OpCode::GetGlobal(name_idx), line);
+            self.compile_expr(&count.value)?;
+            let elem_size = type_args.first().map_or(8, type_expr_size);
+            if elem_size != 1 {
+                self.emit_constant(Value::Int(elem_size), line)?;
+                self.emit_op(OpCode::Mul, line);
+            }
+            self.emit_op(OpCode::Call(1), line);
+            return Ok(());
+        }
+
+        let name_idx = self.add_constant(Value::from(global))?;
+        self.emit_op(OpCode::GetGlobal(name_idx), line);
+        for arg in args {
+            self.compile_expr(&arg.value)?;
+        }
+        self.emit_op(OpCode::Call(args.len()), line);
+        Ok(())
     }
 
     /// Compiles a statement inside the function body.
@@ -513,7 +630,7 @@ impl FunctionCompiler {
                             self.compile_expr(callee)?;
                             self.compile_expr(left)?;
                             for arg in args {
-                                self.compile_expr(arg)?;
+                                self.compile_expr(&arg.value)?;
                             }
                             self.emit_op(OpCode::Call(args.len() + 1), line);
                         } else {
@@ -584,24 +701,40 @@ impl FunctionCompiler {
                 if let ExprKind::Variable(ident) = &callee.kind {
                     if ident.name == "println" {
                         for arg in args {
-                            self.compile_expr(arg)?;
+                            self.compile_expr(&arg.value)?;
                         }
                         self.emit_op(OpCode::Println(args.len()), line);
                         return Ok(());
                     } else if ident.name == "print" {
                         for arg in args {
-                            self.compile_expr(arg)?;
+                            self.compile_expr(&arg.value)?;
                         }
                         self.emit_op(OpCode::Print(args.len()), line);
                         return Ok(());
                     }
                 }
 
+                // `mem.*` intrinsic namespace.
+                if let Some((op, type_args)) = mem_intrinsic(callee) {
+                    return self.compile_mem_intrinsic(&op, &type_args, args, line);
+                }
+
+                // Runtime namespaces use a dot: `math.sqrt`, `cpu.arch`.
+                if let Some((ns, member)) = namespace_call(callee) {
+                    let name_idx = self.add_constant(Value::from(format!("{ns}::{member}")))?;
+                    self.emit_op(OpCode::GetGlobal(name_idx), line);
+                    for arg in args {
+                        self.compile_expr(&arg.value)?;
+                    }
+                    self.emit_op(OpCode::Call(args.len()), line);
+                    return Ok(());
+                }
+
                 // Method call: resolve `Type::method` dynamically at runtime.
                 if let ExprKind::MemberAccess { object, member } = &callee.kind {
                     self.compile_expr(object)?;
                     for arg in args {
-                        self.compile_expr(arg)?;
+                        self.compile_expr(&arg.value)?;
                     }
                     let name_idx = self.add_constant(Value::from(member.name.clone()))?;
                     self.emit_op(
@@ -631,7 +764,7 @@ impl FunctionCompiler {
                                 self.emit_push_string(&path[1].name, line)?;
                                 for (index, arg) in args.iter().enumerate() {
                                     self.emit_push_string(&index.to_string(), line)?;
-                                    self.compile_expr(arg)?;
+                                    self.compile_expr(&arg.value)?;
                                 }
                                 self.emit_make_struct(&enum_name, args.len() + 1, line)?;
                                 return Ok(());
@@ -660,11 +793,15 @@ impl FunctionCompiler {
 
                 self.compile_expr(callee)?;
                 for arg in args {
-                    self.compile_expr(arg)?;
+                    self.compile_expr(&arg.value)?;
                 }
                 self.emit_op(OpCode::Call(args.len()), line);
             }
-            ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
+            ExprKind::TypeApply { callee, .. } => {
+                // Type arguments are erased in the bytecode backend.
+                self.compile_expr(callee)?;
+            }
+            ExprKind::Block(block) | ExprKind::RawBlock(block) => {
                 self.compile_block(block)?;
             }
             ExprKind::If {
@@ -738,7 +875,16 @@ impl FunctionCompiler {
 
                 self.emit_op(OpCode::Nil, line);
             }
-            ExprKind::For { var, iter, body } => {
+            ExprKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                let PatternKind::Variable(var) = &pattern.kind else {
+                    return Err(CompileError::UnsupportedSyntax(
+                        "only identifier patterns are supported in for loops".into(),
+                    ));
+                };
                 // If iterator is a range `start..end`
                 if let ExprKind::Range {
                     start,
@@ -927,6 +1073,18 @@ impl FunctionCompiler {
                 self.emit_op(OpCode::GetIndex, line);
             }
             ExprKind::MemberAccess { object, member } => {
+                // Unit enum variants are written `Shape.Empty`.
+                if let ExprKind::Variable(ns) = &object.kind {
+                    let path = [ns.clone(), member.clone()];
+                    if let Some((enum_name, EnumVariantShape::Unit)) =
+                        self.types.enum_variant(&path)
+                    {
+                        self.emit_push_string("__variant", line)?;
+                        self.emit_push_string(&member.name, line)?;
+                        self.emit_make_struct(&enum_name, 1, line)?;
+                        return Ok(());
+                    }
+                }
                 self.compile_expr(object)?;
                 let name_idx = self.add_constant(Value::from(member.name.clone()))?;
                 self.emit_op(OpCode::GetField(name_idx), line);
@@ -977,9 +1135,14 @@ impl FunctionCompiler {
                         }
                         PatternKind::EnumTuple { path, patterns } => {
                             let variant = self.types.enum_variant(path).map(|(_, shape)| shape);
-                            match variant {
+                            // Positional patterns bind tuple payloads by index and
+                            // named payloads by declaration order.
+                            let payload_keys: Vec<String> = match variant {
                                 Some(EnumVariantShape::Tuple(expected))
-                                    if expected == patterns.len() => {}
+                                    if expected == patterns.len() =>
+                                {
+                                    (0..expected).map(|i| i.to_string()).collect()
+                                }
                                 Some(EnumVariantShape::Tuple(expected)) => {
                                     return Err(CompileError::UnsupportedSyntax(format!(
                                         "enum variant '{}::{}' expects {expected} fields, found {}",
@@ -988,22 +1151,31 @@ impl FunctionCompiler {
                                         patterns.len()
                                     )));
                                 }
+                                Some(EnumVariantShape::Struct(fields))
+                                    if fields.len() == patterns.len() =>
+                                {
+                                    fields
+                                }
+                                Some(EnumVariantShape::Struct(fields)) => {
+                                    return Err(CompileError::UnsupportedSyntax(format!(
+                                        "enum variant '{}::{}' expects {} fields, found {}",
+                                        path[0].name,
+                                        path[1].name,
+                                        fields.len(),
+                                        patterns.len()
+                                    )));
+                                }
                                 _ => {
                                     return Err(CompileError::UnsupportedSyntax(format!(
-                                        "'{}::{}' is not a tuple enum variant",
+                                        "'{}::{}' is not an enum variant with a payload",
                                         path[0].name, path[1].name
                                     )));
                                 }
-                            }
+                            };
                             let jump = self.emit_variant_check(val_slot, &path[1].name, line)?;
                             fail_jumps.push(jump);
-                            for (index, pattern) in patterns.iter().enumerate() {
-                                self.bind_match_payload(
-                                    val_slot,
-                                    &index.to_string(),
-                                    pattern,
-                                    line,
-                                )?;
+                            for (key, pattern) in payload_keys.iter().zip(patterns.iter()) {
+                                self.bind_match_payload(val_slot, key, pattern, line)?;
                             }
                         }
                         PatternKind::EnumStruct { path, fields } => {
@@ -1111,15 +1283,15 @@ impl FunctionCompiler {
                 }
             }
         }
-        self.end_scope(line);
+        self.end_scope_preserving_value(line);
         Ok(())
     }
 
     /// Finishes function compilation and returns the `CompiledFunction`.
     pub fn finish(mut self) -> CompiledFunction {
-        // Guarantee return at end of function
+        // Guarantee return at end of function. The block value (or `nil` for a
+        // statement-terminated block) is already on the stack.
         if !matches!(self.chunk.code.last(), Some(OpCode::Return)) {
-            self.emit_op(OpCode::Nil, 1);
             self.emit_op(OpCode::Return, 1);
         }
 

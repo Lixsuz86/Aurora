@@ -1,0 +1,22 @@
+// Golden test: structs, constructors and extension methods.
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+extend Point {
+    def sum(self) -> i64 {
+        self.x + self.y
+    }
+
+    def scaled(self, factor: i64) -> i64 {
+        self.sum() * factor
+    }
+}
+
+def main() {
+    let p = Point(x: 3, y: 4)
+    println(p.sum())
+    println(p.scaled(10))
+}

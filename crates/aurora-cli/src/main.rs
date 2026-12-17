@@ -2,10 +2,12 @@
 
 mod cli;
 mod formatter;
+mod json;
+mod migrate;
 mod repl;
 
 use clap::Parser as ClapParser;
-use cli::{Cli, Commands};
+use cli::{AotBackend, Cli, Commands};
 use repl::Repl;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,8 @@ fn main() {
             target,
             lto,
             emit_llvm,
+            emit_asm,
+            backend,
         }) => aot_file(
             &file,
             output.as_deref(),
@@ -37,9 +41,21 @@ fn main() {
             target.as_deref(),
             lto,
             emit_llvm,
+            emit_asm,
+            backend,
         ),
-        Some(Commands::Check { file }) => check_file(&file),
-        Some(Commands::Fmt { files, check }) => fmt_files(&files, check),
+        Some(Commands::Mir { file }) => mir_file(&file),
+        Some(Commands::Check { file, json }) => check_file(&file, json),
+        Some(Commands::Fmt {
+            files,
+            check,
+            json,
+        }) => fmt_files(&files, check, json),
+        Some(Commands::Migrate {
+            files,
+            check,
+            json,
+        }) => migrate_files(&files, check, json),
         Some(Commands::Repl) => run_repl(),
         Some(Commands::Version) => {
             print_banner();
@@ -294,6 +310,8 @@ fn aot_file(
     target: Option<&str>,
     lto: bool,
     emit_llvm: bool,
+    emit_asm: bool,
+    backend: AotBackend,
 ) -> i32 {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
@@ -354,7 +372,18 @@ fn aot_file(
     );
 
     if emit_llvm {
-        match aurora_codegen::generate_ir(&program, target) {
+        let generated = match backend {
+            AotBackend::Bytecode => aurora_codegen::generate_ir(&program, target),
+            AotBackend::Mir => aurora_codegen::lower_to_mir(&program)
+                .and_then(|module| aurora_codegen::generate_mir_ir(&module, target)),
+            AotBackend::X64 => {
+                eprintln!(
+                    "LLVM IR emission is not available for --backend x64; use --emit-asm instead."
+                );
+                return 1;
+            }
+        };
+        match generated {
             Ok(ir) => {
                 let ir_path = output_path.with_extension("ll");
                 if let Err(err) = fs::write(&ir_path, ir) {
@@ -370,18 +399,69 @@ fn aot_file(
         }
     }
 
+    if emit_asm {
+        if backend != AotBackend::X64 {
+            eprintln!("--emit-asm is only supported with --backend x64 for now.");
+            return 1;
+        }
+        let module = match aurora_codegen::lower_to_mir(&program) {
+            Ok(module) => module,
+            Err(err) => {
+                eprintln!("MIR lowering failed: {err}");
+                return 1;
+            }
+        };
+        match aurora_x64::generate_assembly(&module) {
+            Ok(assembly) => {
+                let asm_path = output_path.with_extension("s");
+                if let Err(err) = fs::write(&asm_path, assembly) {
+                    eprintln!("Failed to write assembly '{}': {err}", asm_path.display());
+                    return 1;
+                }
+                println!("Wrote x86-64 assembly to '{}'", asm_path.display());
+            }
+            Err(err) => {
+                eprintln!("x86-64 code generation failed: {err}");
+                return 1;
+            }
+        }
+    }
+
     let options = aurora_codegen::NativeOptions {
         opt_level: opt,
         target: target.map(ToString::to_string),
         lto,
     };
 
-    match aurora_codegen::compile_native(&program, &output_path, &options) {
+    let compiled: Result<(), String> = match backend {
+        AotBackend::Bytecode => aurora_codegen::compile_native(&program, &output_path, &options)
+            .map_err(|err| err.to_string()),
+        AotBackend::Mir => aurora_codegen::compile_native_via_mir(&program, &output_path, &options)
+            .map_err(|err| err.to_string()),
+        AotBackend::X64 => aurora_codegen::lower_to_mir(&program)
+            .map_err(|err| err.to_string())
+            .and_then(|module| {
+                let options = aurora_x64::X64Options {
+                    opt_level: opt,
+                    target: target.map(ToString::to_string),
+                    lto,
+                };
+                aurora_x64::compile_module(&module, &output_path, &options)
+                    .map_err(|err| err.to_string())
+            }),
+    };
+
+    match compiled {
         Ok(()) => {
             println!(
-                "Compiled '{}' -> '{}' (native AOT, -O{}, lto={lto})",
+                "Compiled '{}' -> '{}' (native AOT via {}, -O{}, lto={lto})",
                 path.display(),
                 output_path.display(),
+                match backend {
+                    AotBackend::Bytecode => "bytecode",
+                    AotBackend::Mir => "MIR",
+                    AotBackend::X64 => "x86-64",
+                },
                 opt.min(3)
             );
             0
@@ -393,9 +473,9 @@ fn aot_file(
     }
 }
 
-fn check_file(path: &Path) -> i32 {
+fn mir_file(path: &Path) -> i32 {
     let source = match fs::read_to_string(path) {
-        Ok(s) => s,
+        Ok(source) => source,
         Err(err) => {
             eprintln!("Error reading '{}': {err}", path.display());
             return 1;
@@ -412,73 +492,358 @@ fn check_file(path: &Path) -> i32 {
 
     let mut lexer = aurora_lexer::Lexer::new(&source);
     let tokens = lexer.tokenize();
-
-    let mut has_errors = false;
-    for diag in lexer.diagnostics() {
-        eprint!("{}", diag.render(&source_file));
-        if diag.level == aurora_lexer::DiagnosticLevel::Error {
-            has_errors = true;
+    let mut lex_errors = false;
+    for diagnostic in lexer.diagnostics() {
+        eprint!("{}", diagnostic.render(&source_file));
+        if diagnostic.level == aurora_lexer::DiagnosticLevel::Error {
+            lex_errors = true;
         }
     }
-
-    if has_errors {
-        eprintln!("Check failed due to syntax errors.");
+    if lex_errors {
+        eprintln!("MIR lowering aborted due to lexical errors.");
         return 1;
     }
 
     let mut parser = aurora_parser::Parser::new(tokens);
     let program = match parser.parse_program() {
-        Ok(prog) => prog,
+        Ok(program) => program,
         Err(err) => {
-            let diag = aurora_lexer::Diagnostic::error(err.to_string(), err.span());
-            eprint!("{}", diag.render(&source_file));
+            eprintln!("Parse error: {err}");
             return 1;
         }
     };
 
     let mut analyzer = aurora_sema::SemanticAnalyzer::new();
-    if let Err(sema_errors) = analyzer.analyze_program(&program) {
-        for err in sema_errors {
-            eprint!("{}", err.to_diagnostic().render(&source_file));
+    if let Err(errors) = analyzer.analyze_program(&program) {
+        for error in &errors {
+            eprint!("{}", error.to_diagnostic().render(&source_file));
         }
-        eprintln!("Check failed due to semantic/type errors.");
+        eprintln!("MIR lowering aborted due to semantic errors.");
         return 1;
     }
 
-    println!(
-        "Check passed: syntax and types are valid ({} items, {} statements).",
-        program.items.len(),
-        program.statements.len()
-    );
-    0
+    match aurora_mir::lower_program(&program) {
+        Ok(module) => {
+            if let Err(errors) = aurora_mir::verify_module(&module) {
+                eprintln!("MIR verification failed:");
+                for error in errors {
+                    eprintln!("  {error}");
+                }
+                return 1;
+            }
+            print!("{module}");
+            0
+        }
+        Err(errors) => {
+            eprintln!("MIR lowering failed:");
+            for error in errors {
+                eprintln!("  {error}");
+            }
+            1
+        }
+    }
 }
 
-fn fmt_files(files: &[PathBuf], check_only: bool) -> i32 {
+fn check_file(path: &Path, as_json: bool) -> i32 {
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{{\"file\":\"{}\",\"ok\":false,\"items\":0,\"statements\":0,\"errors\":[{{\"level\":\"error\",\"message\":\"{}\",\"line\":0,\"column\":0,\"start\":0,\"end\":0,\"label\":null,\"hints\":[]}}],\"warnings\":[]}}",
+                    json::escape(&path.display().to_string()),
+                    json::escape(&format!("cannot read file: {err}"))
+                );
+            } else {
+                eprintln!("Error reading '{}': {err}", path.display());
+            }
+            return 1;
+        }
+    };
+
+    let file_id = aurora_ast::FileId(0);
+    let source_file = aurora_ast::SourceFile::new(
+        file_id,
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        &source,
+        Some(path.to_path_buf()),
+    );
+
+    let mut lexer = aurora_lexer::Lexer::new(&source);
+    let tokens = lexer.tokenize();
+    let mut diagnostics: Vec<aurora_lexer::Diagnostic> = lexer.diagnostics().to_vec();
+    let mut items = 0;
+    let mut statements = 0;
+
+    let has_lex_errors = diagnostics
+        .iter()
+        .any(|diag| diag.level == aurora_lexer::DiagnosticLevel::Error);
+
+    if !has_lex_errors {
+        let mut parser = aurora_parser::Parser::new(tokens);
+        match parser.parse_program() {
+            Ok(program) => {
+                items = program.items.len();
+                statements = program.statements.len();
+
+                let mut analyzer = aurora_sema::SemanticAnalyzer::new();
+                if let Err(errors) = analyzer.analyze_program(&program) {
+                    diagnostics.extend(errors.iter().map(aurora_sema::SemanticError::to_diagnostic));
+                }
+            }
+            Err(err) => {
+                diagnostics.push(aurora_lexer::Diagnostic::error(err.to_string(), err.span()));
+            }
+        }
+    }
+
+    let ok = !diagnostics
+        .iter()
+        .any(|diag| diag.level == aurora_lexer::DiagnosticLevel::Error);
+
+    if as_json {
+        let (errors, warnings) = json::diagnostic_arrays(&diagnostics, &source_file);
+        println!(
+            "{{\"file\":\"{}\",\"ok\":{},\"items\":{},\"statements\":{},\"errors\":[{}],\"warnings\":[{}]}}",
+            json::escape(&path.display().to_string()),
+            ok,
+            items,
+            statements,
+            errors,
+            warnings
+        );
+    } else {
+        for diag in &diagnostics {
+            eprint!("{}", diag.render(&source_file));
+        }
+        if ok {
+            println!(
+                "Check passed: syntax and types are valid ({items} items, {statements} statements)."
+            );
+        } else {
+            eprintln!("Check failed due to syntax or semantic/type errors.");
+        }
+    }
+
+    i32::from(!ok)
+}
+
+fn fmt_files(paths: &[PathBuf], check_only: bool, as_json: bool) -> i32 {
+    if paths.is_empty() {
+        if as_json {
+            println!("{{\"ok\":false,\"files\":[],\"error\":\"no files specified\"}}");
+        } else {
+            eprintln!("Error: No files specified to format.");
+        }
+        return 1;
+    }
+
+    let files = match expand_aurora_paths(paths) {
+        Ok(files) => files,
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{{\"ok\":false,\"files\":[],\"error\":\"{}\"}}",
+                    json::escape(&err)
+                );
+            } else {
+                eprintln!("Error: {err}");
+            }
+            return 1;
+        }
+    };
+
     if files.is_empty() {
-        eprintln!("Error: No files specified to format.");
+        if as_json {
+            println!("{{\"ok\":false,\"files\":[],\"error\":\"no Aurora files found\"}}");
+        } else {
+            eprintln!("Error: No Aurora (*.au) files found in the given paths.");
+        }
         return 1;
     }
 
     let mut all_formatted = true;
-    for file in files {
+    let mut entries = Vec::new();
+
+    for file in &files {
+        let file_name = json::escape(&file.display().to_string());
         match formatter::format_file(file, check_only) {
-            Ok(true) => {
-                if !check_only {
-                    println!("Formatted: {}", file.display());
+            Ok(formatted) => {
+                if !formatted {
+                    all_formatted = false;
                 }
-            }
-            Ok(false) => {
-                println!("Unformatted: {}", file.display());
-                all_formatted = false;
+                if !as_json {
+                    if !check_only {
+                        println!("Formatted: {}", file.display());
+                    } else if !formatted {
+                        println!("Unformatted: {}", file.display());
+                    }
+                }
+                entries.push(format!(
+                    "{{\"file\":\"{file_name}\",\"formatted\":{formatted},\"error\":null}}"
+                ));
             }
             Err(err) => {
-                eprintln!("Error formatting '{}': {err}", file.display());
                 all_formatted = false;
+                if !as_json {
+                    eprintln!("Error formatting '{}': {err}", file.display());
+                }
+                entries.push(format!(
+                    "{{\"file\":\"{file_name}\",\"formatted\":false,\"error\":\"{}\"}}",
+                    json::escape(&err.to_string())
+                ));
             }
         }
     }
 
+    let ok = all_formatted;
+    if as_json {
+        println!("{{\"ok\":{ok},\"files\":[{}]}}", entries.join(","));
+    }
+
     i32::from(check_only && !all_formatted)
+}
+
+fn migrate_files(paths: &[PathBuf], check_only: bool, as_json: bool) -> i32 {
+    if paths.is_empty() {
+        if as_json {
+            println!("{{\"ok\":false,\"files\":[],\"error\":\"no files specified\"}}");
+        } else {
+            eprintln!("Error: No files specified to migrate.");
+        }
+        return 1;
+    }
+
+    let files = match expand_aurora_paths(paths) {
+        Ok(files) => files,
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{{\"ok\":false,\"files\":[],\"error\":\"{}\"}}",
+                    json::escape(&err)
+                );
+            } else {
+                eprintln!("Error: {err}");
+            }
+            return 1;
+        }
+    };
+
+    if files.is_empty() {
+        if as_json {
+            println!("{{\"ok\":false,\"files\":[],\"error\":\"no Aurora files found\"}}");
+        } else {
+            eprintln!("Error: No Aurora (*.au) files found in the given paths.");
+        }
+        return 1;
+    }
+
+    let mut needs_migration = false;
+    let mut had_error = false;
+    let mut entries = Vec::new();
+
+    for file in &files {
+        let file_name = json::escape(&file.display().to_string());
+        let source = match fs::read_to_string(file) {
+            Ok(source) => source,
+            Err(err) => {
+                had_error = true;
+                if !as_json {
+                    eprintln!("Error reading '{}': {err}", file.display());
+                }
+                entries.push(format!(
+                    "{{\"file\":\"{file_name}\",\"changed\":false,\"notes\":[],\"error\":\"{}\"}}",
+                    json::escape(&err.to_string())
+                ));
+                continue;
+            }
+        };
+
+        let report = migrate::migrate_source(&source);
+        let notes = report
+            .notes
+            .iter()
+            .map(|note| format!("\"{}\"", json::escape(note)))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        if report.changed {
+            needs_migration = true;
+            if check_only {
+                if !as_json {
+                    println!("Needs migration: {}", file.display());
+                }
+            } else if let Err(err) = fs::write(file, &report.output) {
+                had_error = true;
+                if !as_json {
+                    eprintln!("Error writing '{}': {err}", file.display());
+                }
+                entries.push(format!(
+                    "{{\"file\":\"{file_name}\",\"changed\":false,\"notes\":[{}],\"error\":\"{}\"}}",
+                    notes,
+                    json::escape(&err.to_string())
+                ));
+                continue;
+            } else if !as_json {
+                println!("Migrated: {}", file.display());
+            }
+        } else if !as_json && !check_only {
+            println!("Already v2: {}", file.display());
+        }
+
+        if !as_json {
+            for note in &report.notes {
+                println!("  note: {note}");
+            }
+        }
+        entries.push(format!(
+            "{{\"file\":\"{file_name}\",\"changed\":{},\"notes\":[{}],\"error\":null}}",
+            report.changed, notes
+        ));
+    }
+
+    let failed = had_error || (check_only && needs_migration);
+    if as_json {
+        println!(
+            "{{\"ok\":{},\"files\":[{}]}}",
+            !failed,
+            entries.join(",")
+        );
+    }
+
+    i32::from(failed)
+}
+
+fn expand_aurora_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_aurora_files(path, &mut files)?;
+        } else {
+            files.push(path.clone());
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn collect_aurora_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|err| format!("cannot read directory '{}': {err}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    entries.sort();
+
+    for path in entries {
+        if path.is_dir() {
+            collect_aurora_files(&path, files)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("au") {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn run_repl() -> i32 {

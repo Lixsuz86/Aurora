@@ -1,36 +1,36 @@
 // Aurora Phase 9 - Native AOT (LLVM) showcase
 
-fn is_prime(n: i64) -> bool {
+def is_prime(n: i64) -> bool {
     if n < 2 {
-        return false;
+        return false
     }
 
-    let mut divisor: i64 = 2;
+    var divisor: i64 = 2
     while divisor * divisor <= n {
         if n % divisor == 0 {
-            return false;
+            return false
         }
-        divisor += 1;
+        divisor += 1
     }
 
-    return true;
+    true
 }
 
-fn main() {
-    println("=== Aurora Native AOT ===");
+def main() {
+    println("=== Aurora Native AOT ===")
 
-    let mut primes: [i64] = [];
-    let mut candidate: i64 = 2;
+    var primes: [i64] = []
+    var candidate: i64 = 2
     while candidate <= 50 {
         if is_prime(candidate) {
-            push(primes, candidate);
+            push(primes, candidate)
         }
-        candidate += 1;
+        candidate += 1
     }
 
-    println("primes:", primes);
-    println("count:", len(primes));
-    println("sum:", array::sum(primes));
-    println("sqrt(2) ~", math::sqrt(2.0));
-    println("platform:", cpu::os(), "/", cpu::arch());
+    println("primes:", primes)
+    println("count:", len(primes))
+    println("sum:", array.sum(primes))
+    println("sqrt(2) ~", math.sqrt(2.0))
+    println("platform:", cpu.os(), "/", cpu.arch())
 }

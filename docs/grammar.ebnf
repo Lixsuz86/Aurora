@@ -1,0 +1,150 @@
+(* Aurora Syntax v2 — EBNF grammar
+   Terminals are quoted. Newline is significant and spelled NL.
+   Commas are optional where a line break already separates entries. *)
+
+program        = { NL }, { item | statement }, EOF ;
+
+item           = [ "pub" ], ( function
+                             | struct_decl
+                             | enum_decl
+                             | protocol_decl
+                             | extend_decl
+                             | type_alias
+                             | use_decl
+                             | extern_block ) ;
+
+(* ---------- Functions ---------- *)
+
+function       = "def", ident, [ type_params ], "(", [ params ], ")",
+                 [ "->", type ], block ;
+
+params         = param, { ",", param }, [ "," ] ;
+param          = ident, ":", type ;
+
+(* ---------- Structs ---------- *)
+
+struct_decl    = "struct", ident, [ type_params ], "{", { NL, struct_field }, NL, "}" ;
+struct_field   = [ "pub" ], ident, ":", type ;
+
+(* ---------- Enums ---------- *)
+
+enum_decl      = "enum", ident, [ type_params ], "{", { NL, variant }, NL, "}" ;
+variant        = ident, [ tuple_payload | struct_payload ] ;
+tuple_payload  = "(", [ type, { ",", type }, [ "," ] ], ")" ;
+struct_payload = "{", { NL, struct_field }, NL, "}" ;
+
+(* ---------- Protocols and extensions ---------- *)
+
+protocol_decl  = "protocol", ident, [ type_params ], "{", { NL, method_sig }, NL, "}" ;
+method_sig     = "def", ident, [ type_params ], "(", [ params ], ")", [ "->", type ] ;
+
+extend_decl    = "extend", type, [ ":", ident, { "+", ident } ], "{",
+                 { NL, function }, NL, "}" ;
+
+(* ---------- Other items ---------- *)
+
+type_alias     = "type", ident, "=", type ;
+use_decl       = "use", path, [ "." , "*" ] ;
+path           = ident, { ".", ident } ;
+extern_block   = "extern", string, "{", { NL, extern_fn }, NL, "}" ;
+extern_fn      = "def", ident, "(", [ params ], ")", [ "->", type ] ;
+
+(* ---------- Types ---------- *)
+
+type           = "def", "(", [ type, { ",", type } ], ")", [ "->", type ]
+               | "Ptr", "<", type, ">"
+               | "MutPtr", "<", type, ">"
+               | type_name, [ "<", type, { ",", type }, ">" ]
+               | "Option", "<", type, ">"
+               | "[", type, [ "]", ]          (* Array<T> *)
+               | "(", [ type, { ",", type } ], ")" ;
+
+(* ---------- Statements ---------- *)
+
+statement      = let_stmt | const_stmt | return_stmt | item | expr_stmt ;
+let_stmt       = ( "let" | "var" ), ident, [ ":", type ], [ "=", expr ] ;
+const_stmt     = "const", ident, ":", type, "=", expr ;
+return_stmt    = "return", [ expr ] ;
+expr_stmt      = expr ;
+
+block          = "{", { NL, statement }, [ NL, expr ], NL, "}" ;
+
+(* ---------- Expressions ---------- *)
+
+expr           = assignment ;
+assignment     = pipeline, [ assign_op, expr ] ;
+assign_op      = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+               | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+pipeline       = coalesce, { "|>", coalesce } ;
+coalesce       = logical_or, { "??", logical_or } ;
+
+logical_or     = logical_and, { "||", logical_and } ;
+logical_and    = bit_or, { "&&", bit_or } ;
+bit_or         = bit_xor, { "|", bit_xor } ;
+bit_xor        = bit_and, { "^", bit_and } ;
+bit_and        = equality, { "&", equality } ;
+equality       = comparison, { ( "==" | "!=" ), comparison } ;
+comparison     = shift, { ( "<" | "<=" | ">" | ">=" ), shift } ;
+shift          = term, { ( "<<" | ">>" ), term } ;
+term           = factor, { ( "+" | "-" ), factor } ;
+factor         = power, { ( "*" | "/" | "%" ), power } ;
+power          = unary, [ "**", power ] ;
+
+unary          = ( "-" | "!" | "~" ), unary
+               | "ref", [ "mut" ], unary
+               | postfix ;
+postfix        = primary, { call | index | member | cast } ;
+call           = [ type_args ], "(", [ args ], ")" ;
+type_args      = "::", "<", type, { ",", type }, ">" ;
+args           = arg, { ",", arg }, [ "," ] ;
+arg            = [ ident, ":" ], expr ;
+index          = "[", expr, "]" ;
+member         = ".", ident ;
+cast           = "as", type ;
+
+primary        = literal
+               | ident
+               | "(" expr ")"
+               | "(" expr, ",", { expr, "," }, ")"
+               | "(", ")"
+               | "[" [ expr, { ",", expr }, [ "," ] ] "]"
+               | block
+               | if_expr
+               | match_expr
+               | while_expr
+               | for_expr
+               | loop_expr
+               | raw_block
+               | lambda
+               | "sizeof", "(", type, ")"
+               | "alignof", "(", type, ")"
+               | "break", [ expr ]
+               | "continue"
+               | "return", [ expr ] ;
+
+if_expr        = "if", expr, block, [ "else", ( if_expr | block ) ] ;
+match_expr     = "match", expr, "{", { NL, arm }, NL, "}" ;
+arm            = pattern, [ "if", expr ], "=>", ( expr | block ) ;
+while_expr     = "while", expr, block ;
+for_expr       = "for", pattern, "in", expr, block ;
+loop_expr      = "loop", block ;
+raw_block      = "raw", block ;
+
+lambda         = "|", [ params ], "|", [ "->", type ], ( expr | block ) ;
+
+(* ---------- Patterns ---------- *)
+
+pattern        = or_pattern ;
+or_pattern     = primary_pattern, { "|", primary_pattern } ;
+primary_pattern = "_"
+                | literal
+                | ident, [ "(", [ pattern, { ",", pattern } ], ")"
+                         | "{", [ ident, [ ":", pattern ], { NL, ... } ], "}" ]
+                | "(", [ pattern, { ",", pattern } ], ")" ;
+
+(* ---------- Lexical ---------- *)
+
+ident          = letter, { letter | digit | "_" } ;
+literal        = int | float | string | char | "true" | "false" | "nil" ;
+NL             = "\n" ;
+EOF            = end of input ;

@@ -63,7 +63,9 @@ pub enum TokenKind {
 
     // High-Level Keywords
     Fn,
+    Def,
     Let,
+    Var,
     Mut,
     Const,
     If,
@@ -81,6 +83,8 @@ pub enum TokenKind {
     Enum,
     Trait,
     Impl,
+    Protocol,
+    Extend,
     Type,
     Use,
     Pub,
@@ -92,6 +96,8 @@ pub enum TokenKind {
     SelfType,  // 'Self'
 
     // Low-Level / Systems Keywords
+    Raw,
+    Ref,
     Unsafe,
     Static,
     Sizeof,
@@ -151,8 +157,9 @@ pub enum TokenKind {
     Arrow,            // -> (return type)
     FatArrow,         // => (match arm / lambda)
     Colon,            // :
-    DoubleColon,      // :: (namespace separator)
-    Semicolon,        // ;
+    DoubleColon,      // :: (explicit generic instantiation)
+    Semicolon,        // ; (legacy separator, removed in v2)
+    Newline,          // statement terminator
     Comma,            // ,
     Dot,              // .
     Question,         // ? (optional / try)
@@ -229,7 +236,9 @@ impl fmt::Display for TokenKind {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Nil => write!(f, "nil"),
             Self::Fn => write!(f, "fn"),
+            Self::Def => write!(f, "def"),
             Self::Let => write!(f, "let"),
+            Self::Var => write!(f, "var"),
             Self::Mut => write!(f, "mut"),
             Self::Const => write!(f, "const"),
             Self::If => write!(f, "if"),
@@ -247,6 +256,8 @@ impl fmt::Display for TokenKind {
             Self::Enum => write!(f, "enum"),
             Self::Trait => write!(f, "trait"),
             Self::Impl => write!(f, "impl"),
+            Self::Protocol => write!(f, "protocol"),
+            Self::Extend => write!(f, "extend"),
             Self::Type => write!(f, "type"),
             Self::Use => write!(f, "use"),
             Self::Pub => write!(f, "pub"),
@@ -256,6 +267,8 @@ impl fmt::Display for TokenKind {
             Self::Await => write!(f, "await"),
             Self::SelfValue => write!(f, "self"),
             Self::SelfType => write!(f, "Self"),
+            Self::Raw => write!(f, "raw"),
+            Self::Ref => write!(f, "ref"),
             Self::Unsafe => write!(f, "unsafe"),
             Self::Static => write!(f, "static"),
             Self::Sizeof => write!(f, "sizeof"),
@@ -303,6 +316,7 @@ impl fmt::Display for TokenKind {
             Self::Colon => write!(f, ":"),
             Self::DoubleColon => write!(f, "::"),
             Self::Semicolon => write!(f, ";"),
+            Self::Newline => write!(f, "<newline>"),
             Self::Comma => write!(f, ","),
             Self::Dot => write!(f, "."),
             Self::Question => write!(f, "?"),

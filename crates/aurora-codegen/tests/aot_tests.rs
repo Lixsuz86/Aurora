@@ -48,7 +48,7 @@ fn run_native(source: &str, name: &str) -> String {
 
 #[test]
 fn test_generate_ir_contains_runtime_declarations() {
-    let program = analyze("fn main() { println(1 + 2); }");
+    let program = analyze("def main() {\n    println(1 + 2)\n}");
     let ir = generate_ir(&program, None).unwrap();
     assert!(ir.contains("%av = type"));
     assert!(ir.contains("declare void @av_add"));
@@ -58,14 +58,14 @@ fn test_generate_ir_contains_runtime_declarations() {
 
 #[test]
 fn test_generate_ir_embeds_target_triple() {
-    let program = analyze("fn main() {}");
+    let program = analyze("def main() {}");
     let ir = generate_ir(&program, Some("x86_64-unknown-linux-gnu")).unwrap();
     assert!(ir.contains("target triple = \"x86_64-unknown-linux-gnu\""));
 }
 
 #[test]
 fn test_unsupported_native_is_rejected() {
-    let program = analyze("fn main() { let m = map::new(); }");
+    let program = analyze("def main() {\n    let m = map.new()\n}");
     let error = generate_ir(&program, None).unwrap_err();
     assert!(
         error.to_string().contains("map::new"),
@@ -81,9 +81,9 @@ fn test_native_arithmetic_and_printing() {
     }
     let stdout = run_native(
         r#"
-        fn main() {
-            println("sum:", 2 + 3 * 4);
-            println("div:", 17 / 5, "mod:", 17 % 5);
+        def main() {
+            println("sum:", 2 + 3 * 4)
+            println("div:", 17 / 5, "mod:", 17 % 5)
         }
         "#,
         "arithmetic",
@@ -99,15 +99,15 @@ fn test_native_recursive_calls() {
     }
     let stdout = run_native(
         r#"
-        fn fib(n: i64) -> i64 {
+        def fib(n: i64) -> i64 {
             if n <= 1 {
-                return n;
+                return n
             }
-            return fib(n - 1) + fib(n - 2);
+            return fib(n - 1) + fib(n - 2)
         }
 
-        fn main() {
-            println("fib(12) =", fib(12));
+        def main() {
+            println("fib(12) =", fib(12))
         }
         "#,
         "recursion",
@@ -123,12 +123,12 @@ fn test_native_arrays_and_stdlib() {
     }
     let stdout = run_native(
         r#"
-        fn main() {
-            let values: [i64] = [3, 1, 2];
-            array::sort(values);
-            println(values);
-            println(str::upper("aurora"));
-            println("len:", len(values));
+        def main() {
+            let values: [i64] = [3, 1, 2]
+            array.sort(values)
+            println(values)
+            println(str.upper("aurora"))
+            println("len:", len(values))
         }
         "#,
         "arrays",
@@ -144,15 +144,15 @@ fn test_native_power_coalesce_and_casts() {
     }
     let stdout = run_native(
         r#"
-        fn main() {
-            println("pow:", 2 ** 10);
-            let empty = nil;
-            let present = 5;
-            println("coalesce:", empty ?? 42);
-            println("present:", present ?? 42);
-            println("cast:", (7 as f64) / 2);
-            println("trunc:", 3.9 as i64);
-            println("text:", 65 as string);
+        def main() {
+            println("pow:", 2 ** 10)
+            let empty = nil
+            let present = 5
+            println("coalesce:", empty ?? 42)
+            println("present:", present ?? 42)
+            println("cast:", (7 as f64) / 2)
+            println("trunc:", 3.9 as i64)
+            println("text:", 65 as string)
         }
         "#,
         "fixes",
@@ -172,16 +172,16 @@ fn test_native_raw_pointers_and_ffi() {
     let stdout = run_native(
         r#"
         extern "C" {
-            fn malloc(size: usize) -> *mut i64;
-            fn free(ptr: *mut i64);
+            def malloc(size: usize) -> MutPtr<i64>
+            def free(ptr: MutPtr<i64>)
         }
 
-        fn main() {
-            unsafe {
-                let cell: *mut i64 = malloc(8);
-                *cell = 1337;
-                println("value:", *cell);
-                free(cell);
+        def main() {
+            raw {
+                let cell: MutPtr<i64> = malloc(8)
+                cell[0] = 1337
+                println("value:", cell[0])
+                free(cell)
             }
         }
         "#,
@@ -198,18 +198,18 @@ fn test_native_branching_and_loops() {
     }
     let stdout = run_native(
         r#"
-        fn main() {
-            let mut total: i64 = 0;
-            let mut i: i64 = 1;
+        def main() {
+            var total: i64 = 0
+            var i: i64 = 1
             while i <= 5 {
                 if i % 2 == 0 {
-                    total += i;
+                    total += i
                 } else {
-                    total += i * 10;
+                    total += i * 10
                 }
-                i += 1;
+                i += 1
             }
-            println("total:", total);
+            println("total:", total)
         }
         "#,
         "loops",
@@ -225,8 +225,8 @@ fn test_native_lto_build() {
     }
     let program = analyze(
         r#"
-        fn main() {
-            println("lto:", 6 * 7);
+        def main() {
+            println("lto:", 6 * 7)
         }
         "#,
     );

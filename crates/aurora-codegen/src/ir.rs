@@ -1,8 +1,8 @@
 //! Lowering from Aurora bytecode (the language IR) to LLVM IR text.
 
-use crate::natives;
 use crate::CodegenError;
 use aurora_ast::ast::Program;
+use aurora_runtime::natives;
 use aurora_vm::opcode::{CastKind, OpCode};
 use aurora_vm::value::{CompiledFunction, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

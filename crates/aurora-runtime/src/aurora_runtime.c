@@ -183,6 +183,20 @@ static char *av_as_cstr(Av *value) {
     return (char *)value->p;
 }
 
+/* Typed accessors used by the typed MIR native backend. */
+
+int64_t av_value_int(Av *value) {
+    return av_as_int(value);
+}
+
+double av_value_float(Av *value) {
+    return av_as_double(value);
+}
+
+const char *av_value_cstr(Av *value) {
+    return av_as_cstr(value);
+}
+
 static AvArray *av_as_array(Av *value) {
     if (value->tag != AV_ARRAY || value->p == NULL) {
         av_die("expected an array value");
@@ -778,6 +792,27 @@ void av_array_new(Av *out, int64_t count, Av *items) {
     out->p = array;
 }
 
+/* Allocates an uninitialised array for the typed MIR array literal path. */
+AvArray *av_array_boxed_new(int64_t count) {
+    return av_array_alloc(count);
+}
+
+/* Returns a pointer to the boxed element slot at `index`. */
+void *av_array_boxed_slot(AvArray *array, int64_t index) {
+    av_need(index >= 0 && index < array->len, "array index out of bounds");
+    return &array->items[index];
+}
+
+void av_array_box(Av *out, AvArray *array) {
+    av_nil(out);
+    out->tag = AV_ARRAY;
+    out->p = array;
+}
+
+AvArray *av_array_unbox(Av *value) {
+    return av_as_array(value);
+}
+
 static int64_t av_normalize_index(int64_t index, int64_t len) {
     return index < 0 ? len + index : index;
 }
@@ -800,10 +835,40 @@ void av_get_index(Av *out, Av *target, Av *index_value) {
         av_string(out, tmp);
         return;
     }
+    if (target->tag == AV_PTR) {
+        av_need(target->p != NULL, "null pointer index");
+        int64_t value;
+        memcpy(&value, (char *)target->p + index * (int64_t)sizeof(int64_t),
+               sizeof(value));
+        av_int(out, value);
+        return;
+    }
     av_die("cannot index this value");
 }
 
 void av_set_index(Av *out, Av *target, Av *index_value, Av *value) {
+    if (target->tag == AV_PTR) {
+        av_need(target->p != NULL, "null pointer index");
+        void *slot =
+            (char *)target->p + av_as_int(index_value) * (int64_t)sizeof(int64_t);
+        switch (value->tag) {
+        case AV_INT:
+        case AV_BOOL:
+            memcpy(slot, &value->i, sizeof(int64_t));
+            break;
+        case AV_FLOAT:
+            memcpy(slot, &value->f, sizeof(double));
+            break;
+        case AV_PTR:
+            memcpy(slot, &value->p, sizeof(void *));
+            break;
+        default:
+            av_die("cannot store this value through a raw pointer");
+            break;
+        }
+        *out = *value;
+        return;
+    }
     AvArray *array = av_as_array(target);
     int64_t index = av_normalize_index(av_as_int(index_value), array->len);
     av_need(index >= 0 && index < array->len, "index out of bounds");

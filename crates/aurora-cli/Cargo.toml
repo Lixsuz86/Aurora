@@ -15,8 +15,10 @@ aurora-ast = { workspace = true }
 aurora-lexer = { workspace = true }
 aurora-parser = { workspace = true }
 aurora-sema = { workspace = true }
+aurora-mir = { workspace = true }
 aurora-vm = { workspace = true }
 aurora-codegen = { workspace = true }
+aurora-x64 = { workspace = true }
 
 clap = { workspace = true }
 thiserror = { workspace = true }

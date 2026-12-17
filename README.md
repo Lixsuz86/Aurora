@@ -22,11 +22,55 @@ Aurora; modern, okunabilir ve ekspresif bir söz dizimini C/Rust düzeyinde sıf
 * **Tavizsiz Performans**: Rust ile geliştirilmiş, gereksiz heap tahsislerinden arındırılmış yüksek performanslı derleyici ve sanal makine.
 * **Çift Modlu Bellek Mimarisi**:
   * *High-level Safe*: GC duraksaması olmadan otomatik güvenli bellek (RAII & Statik Yaşam Süresi).
-  * *Low-level System*: Doğrudan ham işaretçiler (`*const T`, `*mut T`), manuel tahsis ve C FFI.
-* **Gelişmiş Tip Sistemi**: Güçlü statik tipleme, yerel tip çıkarımı, jenerikler (`struct Box<T>`, `fn id<T>(x: T)`), trait'ler ve dinamik trait dispatch'i (`impl Trait for Type`), null güvenliği (`Option<T>`), pattern matching.
-* **Kapsamlı Standart Kütüphane**: `math`, `str`, `array`, `map`, `set`, `io`, `time`, `channel`, `ptr`, `bit` ve `cpu` modülleri (`math::sqrt`, `str::upper`, `map::set`, `channel::send`).
-* **Düşük Seviyeli Sistem Erişimi**: `unsafe` blokları, ham işaretçiler (`*const T`, `*mut T`), `alloc`/`free`/`realloc`, `extern "C"` ile C ABI FFI, ve bit düzeyinde işlemler (`bit::count_ones`, `bit::rotl`).
+  * *Low-level System*: Doğrudan ham işaretçiler (`Ptr<T>`, `MutPtr<T>`), `raw { }` blokları, manuel tahsis ve C FFI.
+* **Gelişmiş Tip Sistemi**: Güçlü statik tipleme, yerel tip çıkarımı, jenerikler (`struct Box<T>`, `def id<T>(value: T) -> T`), `protocol`'ler ve dinamik dispatch (`extend Type: Protocol`), null güvenliği (`T?`), pattern matching.
+* **Kapsamlı Standart Kütüphane**: `math`, `str`, `array`, `map`, `set`, `io`, `time`, `channel`, `ptr`, `bit` ve `cpu` modülleri (`math.sqrt`, `str.upper`, `map.set`, `channel.send`).
+* **Düşük Seviyeli Sistem Erişimi**: `raw { }` blokları, ham işaretçiler (`Ptr<T>`, `MutPtr<T>`), `mem.alloc`/`mem.free`, `extern "C"` ile C ABI FFI ve bit düzeyinde işlemler (`bit.count_ones`, `bit.rotl`).
 * **Native AOT (LLVM)**: Aurora IR'yi LLVM IR'ye indirgeyip `clang` ile platforma özgü makine kodu üretir (`aurora aot`). `-O0..-O3`, `--lto` ve `--target <triple>` desteklenir. AOT backend'i çekirdek dil, sayılar, diziler, işaretçiler/FFI ve senkron standart kütüphane alt kümesini kapsar; `map`, `set` ve `channel` gibi dinamik yapılar VM üzerinde çalışmaya devam eder.
+
+---
+
+## Hızlı Söz Dizimi (v2)
+
+```au
+// Tek dilbilgisi, iki güç seviyesi.
+struct Point {
+    x: i64
+    y: i64
+}
+
+extend Point {
+    def sum(self) -> i64 {
+        self.x + self.y
+    }
+}
+
+def main() {
+    let p = Point(x: 3, y: 4)
+    var total = p.sum()
+    total += 1
+    println(total)
+
+    let buffer = mem.alloc::<i64>(4)
+    raw {
+        buffer[0] = 42
+        println(buffer[0])
+        mem.free(buffer)
+    }
+}
+```
+
+Kurallar: satır sonu ifade sonudur (`;` yok), `let` immutable / `var` mutable,
+`ref place` adres alır, `p[0]` pointer dereference'ıdır. Tam sözleşme için
+[`docs/syntax-v2.md`](docs/syntax-v2.md), biçim için [`docs/style.md`](docs/style.md).
+
+Eski `fn` / `let mut` / `trait` / `impl` / `unsafe` / `*mut T` sözdizimi 0.2'de
+kaldırılmıştır. Mevcut dosyaları taşımak için:
+
+```bash
+aurora migrate src/          # yerinde yeniden yaz
+aurora migrate --check src/  # yalnızca raporla
+```
 
 ---
 
@@ -36,9 +80,10 @@ Aurora; modern, okunabilir ve ekspresif bir söz dizimini C/Rust düzeyinde sıf
 * `crates/aurora-lexer`: Sıfır kopyalı (zero-copy), UTF-8 destekli tokenizasyon motoru.
 * `crates/aurora-parser`: Pratt algoritması tabanlı öncelik denetimli söz dizimi ayrıştırıcısı.
 * `crates/aurora-sema`: Semantik analiz, tip çıkarımı ve hiyerarşik sembol tablosu.
+* `crates/aurora-mir`: Tipli ara temsil (MIR): basic block CFG, tipli local'ler, aggregate kurulumu, doğrulayıcı ve metin yazıcı. AST→MIR indirgemesi P1 kapsamında çekirdek dili kapsar.
 * `crates/aurora-vm`: Komut kümesi (Bytecode OpCodes), yüksek performanslı sanal makine, standart kütüphane (`stdlib`) ve C ABI/FFI katmanı (`ffi`).
 * `crates/aurora-codegen`: Aurora IR'den LLVM IR üreten native AOT backend'i ve C ABI runtime'ı.
-* `crates/aurora-cli`: `aurora` komut satırı arayüzü (`run`, `build`, `aot`, `check`, `repl`, `fmt`).
+* `crates/aurora-cli`: `aurora` komut satırı arayüzü (`run`, `build`, `aot`, `mir`, `check`, `fmt`, `migrate`, `repl`) ve `--json` çıktı modu.
 
 ---
 
@@ -59,8 +104,25 @@ cargo clippy --workspace
 # CLI uygulamasını çalıştırma
 cargo run -p aurora-cli -- --help
 
+# Sözdizimi ve tip denetimi (makine okunabilir JSON ile)
+cargo run -p aurora-cli -- check --json examples/fibonacci.au
+
+# Tipli MIR'i indirge ve doğrula
+cargo run -p aurora-cli -- mir examples/fibonacci.au
+
+# Biçimlendirme ve biçim denetimi
+cargo run -p aurora-cli -- fmt examples/fibonacci.au
+cargo run -p aurora-cli -- fmt --check --json examples/fibonacci.au
+
+# Eski (0.1) kaynakları v2'ye taşıma
+cargo run -p aurora-cli -- migrate --check examples/
+cargo run -p aurora-cli -- migrate examples/
+
 # LLVM tabanlı native derleme (clang gerekir)
 cargo run -p aurora-cli -- aot examples/fibonacci.au -O 3 --lto
+
+# Deneysel tipli MIR backend'i (skaler alt küme)
+cargo run -p aurora-cli -- aot examples/fibonacci.au --backend mir -o fib
 
 # Üretilen LLVM IR'yi de sakla
 cargo run -p aurora-cli -- aot examples/fibonacci.au --emit-llvm
@@ -71,5 +133,6 @@ cargo run -p aurora-cli -- aot examples/fibonacci.au --emit-llvm
 ## Yol Haritası ve Kurallar
 
 * Detaylı aşamalar ve fazlar için: [`ROADMAP.md`](ROADMAP.md)
+* Tipli MIR modeli ve P1 backend hattı için: [`docs/mir.md`](docs/mir.md)
 * Geliştirme ilkeleri ve yapay zeka standartları için: [`AI_RULES.md`](AI_RULES.md)
 

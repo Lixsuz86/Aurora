@@ -9,9 +9,10 @@
 //! code and links an executable for the host (or a `--target` triple).
 
 mod ir;
-mod natives;
+mod mir_llvm;
 
 use aurora_ast::ast::Program;
+use aurora_mir::Module as MirModule;
 use aurora_vm::BytecodeCompiler;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 pub use ir::generate_ir;
+pub use mir_llvm::generate_ir as generate_mir_ir;
 
 /// Errors produced while lowering Aurora IR or invoking the native toolchain.
 #[derive(Debug, Error, PartialEq, Clone)]
@@ -67,6 +69,49 @@ pub fn generate_program_ir(program: &Program) -> Result<String, CodegenError> {
     generate_ir(program, None)
 }
 
+/// Lowers `program` to typed MIR, verifying it before returning.
+///
+/// # Errors
+///
+/// Returns [`CodegenError::Compilation`] when lowering or verification fails.
+pub fn lower_to_mir(program: &Program) -> Result<MirModule, CodegenError> {
+    let mut module = aurora_mir::lower_program(program).map_err(|errors| {
+        let messages = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        CodegenError::Compilation(format!("MIR lowering failed: {messages}"))
+    })?;
+
+    aurora_mir::optimize_module(&mut module);
+
+    aurora_mir::verify_module(&module).map_err(|errors| {
+        let messages = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        CodegenError::Compilation(format!("MIR verification failed: {messages}"))
+    })?;
+
+    Ok(module)
+}
+
+/// Compiles `program` into a native executable through typed MIR.
+///
+/// This is the P1 native path. It lowers the AST to MIR, verifies it, and then
+/// emits LLVM IR directly from the typed representation.
+pub fn compile_native_via_mir(
+    program: &Program,
+    output: &Path,
+    options: &NativeOptions,
+) -> Result<(), CodegenError> {
+    let module = lower_to_mir(program)?;
+    let ir = generate_mir_ir(&module, options.target.as_deref())?;
+    compile_ir(&ir, output, options)
+}
+
 /// Compiles `program` into a native executable at `output`.
 ///
 /// This writes the generated IR and the bundled C runtime to a temporary
@@ -77,6 +122,10 @@ pub fn compile_native(
     options: &NativeOptions,
 ) -> Result<(), CodegenError> {
     let ir = generate_ir(program, options.target.as_deref())?;
+    compile_ir(&ir, output, options)
+}
+
+fn compile_ir(ir: &str, output: &Path, options: &NativeOptions) -> Result<(), CodegenError> {
     let clang = find_clang().ok_or_else(|| {
         CodegenError::Toolchain(
             "clang was not found. Install LLVM or set the AURORA_CLANG environment variable."
@@ -88,7 +137,7 @@ pub fn compile_native(
     std::fs::create_dir_all(&workspace).map_err(|error| io_error(&error))?;
     let ir_path = workspace.join("module.ll");
     let runtime_path = workspace.join("aurora_runtime.c");
-    std::fs::write(&ir_path, &ir).map_err(|error| io_error(&error))?;
+    std::fs::write(&ir_path, ir).map_err(|error| io_error(&error))?;
     std::fs::write(&runtime_path, runtime_c()).map_err(|error| io_error(&error))?;
 
     let mut command = Command::new(&clang);
@@ -126,7 +175,7 @@ pub fn compile_native(
 /// Returns the C runtime bundled with the backend.
 #[must_use]
 pub fn runtime_c() -> &'static str {
-    include_str!("runtime/aurora_runtime.c")
+    aurora_runtime::runtime_c()
 }
 
 /// Attempts to locate a usable `clang` executable.

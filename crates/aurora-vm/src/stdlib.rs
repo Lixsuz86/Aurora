@@ -38,6 +38,8 @@ fn register_core(vm: &mut Vm) {
     vm.define_native("clock", Some(0), native_clock);
     vm.define_native("alloc", Some(1), native_alloc);
     vm.define_native("free", Some(1), native_free);
+    vm.define_native("mem::copy", Some(3), native_mem_copy);
+    vm.define_native("mem::fill", Some(3), native_mem_fill);
     vm.define_native("len", Some(1), native_len);
     vm.define_native("push", Some(2), native_array_push);
     vm.define_native("pop", Some(1), native_array_pop);
@@ -288,6 +290,27 @@ fn native_alloc(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
 fn native_free(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
     let ptr = arg(args, 0)?.as_ptr()?;
     vm.memory.free(ptr);
+    Ok(Value::Nil)
+}
+
+fn native_mem_copy(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let dst = as_int(arg(args, 0)?)? as usize;
+    let src = as_int(arg(args, 1)?)? as usize;
+    let len = as_int(arg(args, 2)?)? as usize;
+    for offset in 0..len {
+        let byte = vm.memory.read_u8(src + offset)?;
+        vm.memory.write_u8(dst + offset, byte)?;
+    }
+    Ok(Value::Nil)
+}
+
+fn native_mem_fill(vm: &mut Vm, args: &[Value]) -> Result<Value, VmError> {
+    let dst = as_int(arg(args, 0)?)? as usize;
+    let byte = as_int(arg(args, 1)?)? as u8;
+    let len = as_int(arg(args, 2)?)? as usize;
+    for offset in 0..len {
+        vm.memory.write_u8(dst + offset, byte)?;
+    }
     Ok(Value::Nil)
 }
 
