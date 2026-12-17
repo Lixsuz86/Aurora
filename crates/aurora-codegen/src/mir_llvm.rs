@@ -11,11 +11,12 @@
 //! construction are reported as [`CodegenError::Unsupported`] until the next
 //! P1 slice adds their layout.
 
-use crate::{natives, CodegenError};
+use crate::CodegenError;
 use aurora_mir::{
     AggregateKind, BinOp, BlockId, Callee, Constant, Function, MirType, Module, Operand, Place,
     Projection, Rvalue, Statement, Terminator, UnOp,
 };
+use aurora_runtime::natives;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 

@@ -1,0 +1,12 @@
+[package]
+name = "aurora-runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared C ABI runtime and native symbol table for Aurora native backends"
+
+[dependencies]
+
+[lints]
+workspace = true

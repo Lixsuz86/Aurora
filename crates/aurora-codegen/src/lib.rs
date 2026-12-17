@@ -10,7 +10,6 @@
 
 mod ir;
 mod mir_llvm;
-mod natives;
 
 use aurora_ast::ast::Program;
 use aurora_mir::Module as MirModule;
@@ -176,7 +175,7 @@ fn compile_ir(ir: &str, output: &Path, options: &NativeOptions) -> Result<(), Co
 /// Returns the C runtime bundled with the backend.
 #[must_use]
 pub fn runtime_c() -> &'static str {
-    include_str!("runtime/aurora_runtime.c")
+    aurora_runtime::runtime_c()
 }
 
 /// Attempts to locate a usable `clang` executable.
