@@ -250,16 +250,39 @@ P2.1 dilimi uçtan uca hattı kurar:
   karışık register/stack argümanları ve CLI üzerinden `--backend x64` çıktısı
   VM/LLVM çıktısıyla karşılaştırılır.
 
+P2.2 dilimi skaler kapsamı ve kontrol akışı uç durumlarını derinleştirir:
+
+- **Tamsayı genişlikleri**: `i8`/`i16`/`i32`/`i64` ve işaretsiz karşılıkları
+  için wrap/trunc/sign-extend, unsigned bölme-kalan, tamsayı karşılaştırmaları,
+  `<<`/`>>`, `&`/`|`/`^`/`~`; float↔tamsayı cast'leri (2^63 eşiği ve wrap,
+  `i64`/`u64`), `bool`/`char` cast'leri ve `char` Eq/Ne karşılaştırmaları.
+- **Float uç durumları**: `f32`/`f64` `%` (`fmod`/`fmodf`), `**` (`pow`/`powf`),
+  NaN karşılaştırmaları ve `f32` karşılaştırmaları.
+- **Kontrol akışı**: kısa devre `&&`/`||`, `for`/`while`/`loop`
+  `break`/`continue`/değerli `break`, iç içe döngüler, `match` tamsayı/bool/char
+  literal desenleri (parser'da char literal deseni dahil). Phi kenar yazımları
+  hedef blok girişi yerine kenar trampolinelerinde uygulanır; böylece swap gibi
+  paralel kopyalar birbirinin üzerine yazmaz.
+- **String ve native'ler**: `string + skaler` birleştirmesi, `as string`
+  cast'leri, `str.char_at` ve `math.*`/`bit.*`/`str.*` skaler native'leri.
+- **CLI hata raporlaması**: `run`/`build`/`aot`/`mir`/`check` parser hatalarını
+  artık kısmi parse sonucuyla yutmadan raporlar ve başarısız döner.
+- **Testler**: x64 entegrasyon testleri genişlik/cast/float/char/bool/string ve
+  kontrol akışı kenar durumlarını çalıştırır; CLI testi x64 ile MIR çıktısını
+  karşılaştırır ve sözdizimi hatalarının raporlandığını doğrular.
+
 Kapsam dışı MIR yapıları (aggregate'ler, bellek projeksiyonları, closure,
 protokol, intrinsics, register allocation) açık `Unsupported` hatalarıyla
-raporlanır ve sonraki P2 dilimlerinde ele alınır.
+raporlanır ve sonraki P2 dilimlerinde ele alınır. Tamsayı `**` iki backend'de
+de henüz desteklenmez; VM'in bilinen skalar sapmaları (ör. `char`
+yazdırma/cast, `u8` trunc, float `%`) x64/LLVM hattında görülmez.
 
 ## Sonraki adım
 
-P1 ve P2.1 tamamlandı. Sonraki adımlar:
+P1, P2.1 ve P2.2 tamamlandı. Sonraki adımlar:
 
-1. P2.2–P2.6: skaler kapsamın uç durumları, aggregate/bellek, closure/protokol
-   ve intrinsics, register allocation, object üretimi ve parite.
+1. P2.3–P2.6: aggregate/bellek, closure/protokol ve intrinsics, register
+   allocation, object üretimi ve parite.
 2. `--backend mir` / `--backend x64` yollarını varsayılan yapmadan önce kapsam
    paritesi ve bilinen front-end/VM farklarının kapatılması.
 

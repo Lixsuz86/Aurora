@@ -3,9 +3,8 @@
 use crate::error::ParseError;
 use aurora_ast::{
     AssignOp, BinaryOp, Block, CallArg, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind,
-    ExternBlock,
-    ExternFunction, FunctionDecl, Ident, ImplDecl, Item, ItemKind, Literal, MatchArm, Param,
-    Pattern, PatternKind, Program, Span, Stmt, StmtKind, StructDecl, StructField, TraitDecl,
+    ExternBlock, ExternFunction, FunctionDecl, Ident, ImplDecl, Item, ItemKind, Literal, MatchArm,
+    Param, Pattern, PatternKind, Program, Span, Stmt, StmtKind, StructDecl, StructField, TraitDecl,
     TypeAliasDecl, TypeExpr, TypeExprKind, TypeParam, UnaryOp, UseDecl,
 };
 use aurora_lexer::{Token, TokenKind};
@@ -213,7 +212,8 @@ impl Parser {
             _ => {
                 let peek = self.peek();
                 Err(ParseError::UnexpectedToken {
-                    expected: "item declaration (def, struct, enum, protocol, extend, type, use)".into(),
+                    expected: "item declaration (def, struct, enum, protocol, extend, type, use)"
+                        .into(),
                     found: peek.kind.to_string(),
                     span: peek.span,
                 })
@@ -288,9 +288,7 @@ impl Parser {
             None
         };
 
-        let (body, has_body) = if allow_signature_only
-            && !self.check(&TokenKind::OpenBrace)
-        {
+        let (body, has_body) = if allow_signature_only && !self.check(&TokenKind::OpenBrace) {
             let end = self.peek().span;
             (Block::new(Vec::new(), end), false)
         } else {
@@ -924,10 +922,7 @@ impl Parser {
 
     /// Skips any newline or legacy semicolon statement separators.
     fn skip_terminators(&mut self) {
-        while matches!(
-            self.peek().kind,
-            TokenKind::Newline | TokenKind::Semicolon
-        ) {
+        while matches!(self.peek().kind, TokenKind::Newline | TokenKind::Semicolon) {
             self.advance();
         }
     }
@@ -936,10 +931,7 @@ impl Parser {
     fn at_statement_end(&self) -> bool {
         matches!(
             self.peek().kind,
-            TokenKind::Newline
-                | TokenKind::Semicolon
-                | TokenKind::CloseBrace
-                | TokenKind::Eof
+            TokenKind::Newline | TokenKind::Semicolon | TokenKind::CloseBrace | TokenKind::Eof
         )
     }
 
@@ -1641,6 +1633,10 @@ impl Parser {
                 PatternKind::Literal(Literal::Bool(b)),
                 tok.span,
             )),
+            TokenKind::Char(c) => Ok(Pattern::new(
+                PatternKind::Literal(Literal::Char(c)),
+                tok.span,
+            )),
             TokenKind::Nil => Ok(Pattern::new(PatternKind::Literal(Literal::Nil), tok.span)),
             TokenKind::OpenParen => {
                 let mut pats = Vec::new();
@@ -2009,6 +2005,41 @@ mod tests {
                 panic!("Expected match expression");
             }
         }
+    }
+
+    #[test]
+    fn test_parse_match_char_and_wildcard_patterns() {
+        let code = r#"let res = match grade {
+            'A' => "excellent"
+            'B' => "good"
+            _ => "other"
+        }"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let stmt = parser.parse_statement().unwrap();
+        assert!(parser.errors().is_empty(), "{:?}", parser.errors());
+
+        let StmtKind::Let {
+            initializer: Some(expr),
+            ..
+        } = stmt.kind
+        else {
+            panic!("Expected let statement");
+        };
+        let ExprKind::Match { arms, .. } = expr.kind else {
+            panic!("Expected match expression");
+        };
+        assert_eq!(arms.len(), 3);
+        assert!(matches!(
+            arms[0].pattern.kind,
+            PatternKind::Literal(Literal::Char('A'))
+        ));
+        assert!(matches!(
+            arms[1].pattern.kind,
+            PatternKind::Literal(Literal::Char('B'))
+        ));
+        assert!(matches!(arms[2].pattern.kind, PatternKind::Wildcard));
     }
 
     #[test]

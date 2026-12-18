@@ -46,16 +46,8 @@ fn main() {
         ),
         Some(Commands::Mir { file }) => mir_file(&file),
         Some(Commands::Check { file, json }) => check_file(&file, json),
-        Some(Commands::Fmt {
-            files,
-            check,
-            json,
-        }) => fmt_files(&files, check, json),
-        Some(Commands::Migrate {
-            files,
-            check,
-            json,
-        }) => migrate_files(&files, check, json),
+        Some(Commands::Fmt { files, check, json }) => fmt_files(&files, check, json),
+        Some(Commands::Migrate { files, check, json }) => migrate_files(&files, check, json),
         Some(Commands::Repl) => run_repl(),
         Some(Commands::Version) => {
             print_banner();
@@ -172,6 +164,14 @@ fn run_file(path: &Path, show_disasm: bool, _args: &[String]) -> i32 {
                 return 1;
             }
         };
+        if !parser.errors().is_empty() {
+            for err in parser.errors() {
+                let diag = aurora_lexer::Diagnostic::error(err.to_string(), err.span());
+                eprint!("{}", diag.render(&source_file));
+            }
+            eprintln!("Execution aborted due to syntax errors.");
+            return 1;
+        }
 
         // Semantic Analysis & Type Checking
         let mut analyzer = aurora_sema::SemanticAnalyzer::new();
@@ -246,6 +246,14 @@ fn build_file(path: &Path, output: Option<&Path>, show_disasm: bool) -> i32 {
             return 1;
         }
     };
+    if !parser.errors().is_empty() {
+        for err in parser.errors() {
+            let diag = aurora_lexer::Diagnostic::error(err.to_string(), err.span());
+            eprint!("{}", diag.render(&source_file));
+        }
+        eprintln!("Build aborted due to syntax errors.");
+        return 1;
+    }
 
     let mut analyzer = aurora_sema::SemanticAnalyzer::new();
     if let Err(sema_errors) = analyzer.analyze_program(&program) {
@@ -352,6 +360,14 @@ fn aot_file(
             return 1;
         }
     };
+    if !parser.errors().is_empty() {
+        for err in parser.errors() {
+            let diag = aurora_lexer::Diagnostic::error(err.to_string(), err.span());
+            eprint!("{}", diag.render(&source_file));
+        }
+        eprintln!("AOT build aborted due to syntax errors.");
+        return 1;
+    }
 
     let mut analyzer = aurora_sema::SemanticAnalyzer::new();
     if let Err(errors) = analyzer.analyze_program(&program) {
@@ -512,6 +528,14 @@ fn mir_file(path: &Path) -> i32 {
             return 1;
         }
     };
+    if !parser.errors().is_empty() {
+        for err in parser.errors() {
+            let diag = aurora_lexer::Diagnostic::error(err.to_string(), err.span());
+            eprint!("{}", diag.render(&source_file));
+        }
+        eprintln!("MIR lowering aborted due to syntax errors.");
+        return 1;
+    }
 
     let mut analyzer = aurora_sema::SemanticAnalyzer::new();
     if let Err(errors) = analyzer.analyze_program(&program) {
@@ -586,9 +610,18 @@ fn check_file(path: &Path, as_json: bool) -> i32 {
                 items = program.items.len();
                 statements = program.statements.len();
 
-                let mut analyzer = aurora_sema::SemanticAnalyzer::new();
-                if let Err(errors) = analyzer.analyze_program(&program) {
-                    diagnostics.extend(errors.iter().map(aurora_sema::SemanticError::to_diagnostic));
+                if parser.errors().is_empty() {
+                    let mut analyzer = aurora_sema::SemanticAnalyzer::new();
+                    if let Err(errors) = analyzer.analyze_program(&program) {
+                        diagnostics
+                            .extend(errors.iter().map(aurora_sema::SemanticError::to_diagnostic));
+                    }
+                } else {
+                    diagnostics.extend(
+                        parser.errors().iter().map(|err| {
+                            aurora_lexer::Diagnostic::error(err.to_string(), err.span())
+                        }),
+                    );
                 }
             }
             Err(err) => {
@@ -804,11 +837,7 @@ fn migrate_files(paths: &[PathBuf], check_only: bool, as_json: bool) -> i32 {
 
     let failed = had_error || (check_only && needs_migration);
     if as_json {
-        println!(
-            "{{\"ok\":{},\"files\":[{}]}}",
-            !failed,
-            entries.join(",")
-        );
+        println!("{{\"ok\":{},\"files\":[{}]}}", !failed, entries.join(","));
     }
 
     i32::from(failed)

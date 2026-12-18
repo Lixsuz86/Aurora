@@ -427,7 +427,12 @@ impl FunctionEmitter<'_> {
         let target = if dest_ty.is_numeric() {
             dest_ty.clone()
         } else {
-            MirType::promote_numeric(&left.ty, &right.ty)
+            let promoted = MirType::promote_numeric(&left.ty, &right.ty);
+            if promoted == MirType::Unknown && left.ty == right.ty {
+                left.ty.clone()
+            } else {
+                promoted
+            }
         };
 
         match target.clone() {
@@ -548,31 +553,13 @@ impl FunctionEmitter<'_> {
                     BinOp::Mul => self.float_binary(bits, "mulsd", "mulss"),
                     BinOp::Div => self.float_binary(bits, "divsd", "divss"),
                     BinOp::Pow => {
-                        if bits != 64 {
-                            return Err(X64Error::Unsupported(
-                                "f32 exponentiation is not supported by the x86-64 backend yet"
-                                    .to_string(),
-                            ));
-                        }
-                        self.emit_call_with_args(
-                            "pow",
-                            &[left.clone(), right.clone()],
-                            &MirType::f64(),
-                        )?;
+                        let symbol = if bits == 64 { "pow" } else { "powf" };
+                        self.emit_call_with_args(symbol, &[left.clone(), right.clone()], &target)?;
                         return self.coerce_result(&target, dest_ty);
                     }
                     BinOp::Rem => {
-                        if bits != 64 {
-                            return Err(X64Error::Unsupported(
-                                "f32 remainder is not supported by the x86-64 backend yet"
-                                    .to_string(),
-                            ));
-                        }
-                        self.emit_call_with_args(
-                            "fmod",
-                            &[left.clone(), right.clone()],
-                            &MirType::f64(),
-                        )?;
+                        let symbol = if bits == 64 { "fmod" } else { "fmodf" };
+                        self.emit_call_with_args(symbol, &[left.clone(), right.clone()], &target)?;
                         return self.coerce_result(&target, dest_ty);
                     }
                     _ => {
@@ -593,6 +580,27 @@ impl FunctionEmitter<'_> {
                 }
                 let left = self.coerce_value(left, &MirType::Bool)?;
                 let right = self.coerce_value(right, &MirType::Bool)?;
+                self.load_from(&slot_addr(right.offset), &right.ty)?;
+                self.line("mov rcx, rax");
+                self.load_from(&slot_addr(left.offset), &left.ty)?;
+                self.line("cmp rax, rcx");
+                self.line(if op == BinOp::Eq {
+                    "sete al"
+                } else {
+                    "setne al"
+                });
+                self.line("movzx eax, al");
+                self.coerce_result(&MirType::Bool, dest_ty)
+            }
+            MirType::Char => {
+                if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    return Err(X64Error::Unsupported(format!(
+                        "operator `{}` is not defined for `char`",
+                        op.as_str()
+                    )));
+                }
+                let left = self.coerce_value(left, &MirType::Char)?;
+                let right = self.coerce_value(right, &MirType::Char)?;
                 self.load_from(&slot_addr(right.offset), &right.ty)?;
                 self.line("mov rcx, rax");
                 self.load_from(&slot_addr(left.offset), &left.ty)?;
@@ -999,6 +1007,7 @@ impl FunctionEmitter<'_> {
             }
             MirType::Char => {
                 self.line("call av_value_int");
+                self.line("mov eax, eax");
             }
             MirType::Float { bits: 64 } => {
                 self.line("call av_value_float");
@@ -1052,6 +1061,10 @@ impl FunctionEmitter<'_> {
 
         match (from, to) {
             (MirType::Bool, MirType::Int { bits, signed }) => self.normalize_int(*bits, *signed),
+            (MirType::Bool, MirType::Char) => {
+                self.line("movzx eax, al");
+                Ok(())
+            }
             (MirType::Bool | MirType::Char, MirType::Float { bits }) => {
                 let instruction = if *bits == 64 { "cvtsi2sd" } else { "cvtsi2ss" };
                 self.line(&format!("{instruction} xmm0, rax"));
@@ -1098,6 +1111,10 @@ impl FunctionEmitter<'_> {
                     signed,
                 },
             ) => {
+                if !signed && *to_bits == 64 {
+                    self.float_to_uint64(*bits)?;
+                    return Ok(());
+                }
                 let instruction = if *bits == 64 {
                     "cvttsd2si rax, xmm0"
                 } else {
@@ -1106,9 +1123,21 @@ impl FunctionEmitter<'_> {
                 self.line(instruction);
                 self.normalize_int(*to_bits, *signed)
             }
+            (MirType::Float { bits }, MirType::Char) => {
+                let instruction = if *bits == 64 {
+                    "cvttsd2si rax, xmm0"
+                } else {
+                    "cvttss2si rax, xmm0"
+                };
+                self.line(instruction);
+                self.line("mov eax, eax");
+                Ok(())
+            }
             (MirType::Int { bits, .. }, MirType::Char) => {
                 match *bits {
-                    8 | 16 | 32 | 64 => self.line("mov eax, eax"),
+                    8 => self.line("movzx eax, al"),
+                    16 => self.line("movzx eax, ax"),
+                    32 | 64 => self.line("mov eax, eax"),
                     _ => {
                         return Err(X64Error::Unsupported(format!(
                             "cannot convert `{from}` to `{to}` in the x86-64 backend"
@@ -1157,10 +1186,47 @@ impl FunctionEmitter<'_> {
             (MirType::String, MirType::Float { .. }) => {
                 self.runtime_cast_result(from, to, "av_cast_float")
             }
+            (MirType::String, MirType::Char) => self.runtime_cast_result(from, to, "av_cast_int"),
             _ => Err(X64Error::Unsupported(format!(
                 "cannot convert `{from}` to `{to}` in the x86-64 backend"
             ))),
         }
+    }
+
+    fn float_to_uint64(&mut self, bits: u16) -> Result<(), X64Error> {
+        let high = self.fresh_label();
+        let done = self.fresh_label();
+        let (load_threshold, compare, convert, subtract) = match bits {
+            64 => (
+                "movabs rax, 0x43e0000000000000\n    movq xmm1, rax",
+                "ucomisd xmm0, xmm1",
+                "cvttsd2si rax, xmm0",
+                "subsd xmm0, xmm1",
+            ),
+            32 => (
+                "mov eax, 0x5f000000\n    movd xmm1, eax",
+                "ucomiss xmm0, xmm1",
+                "cvttss2si rax, xmm0",
+                "subss xmm0, xmm1",
+            ),
+            other => {
+                return Err(X64Error::Unsupported(format!(
+                    "cannot convert `f{other}` to `u64` in the x86-64 backend"
+                )));
+            }
+        };
+        self.line(load_threshold);
+        self.line(compare);
+        self.line(&format!("jae {high}"));
+        self.line(convert);
+        self.line(&format!("jmp {done}"));
+        self.label(&high);
+        self.line(subtract);
+        self.line(convert);
+        self.line("movabs rcx, 0x8000000000000000");
+        self.line("xor rax, rcx");
+        self.label(&done);
+        Ok(())
     }
 
     fn int_to_float(&mut self, bits: u16, signed: bool, float_bits: u16) {
@@ -1206,11 +1272,13 @@ impl FunctionEmitter<'_> {
     }
 
     fn emit_terminator(&mut self, terminator: &Terminator) -> Result<(), X64Error> {
-        self.materialize_phi_edges(terminator)?;
         match terminator {
             Terminator::Goto(target) => {
-                let label = self.block_label(*target);
+                let mut pending = Vec::new();
+                let mut labels = BTreeMap::new();
+                let label = self.target_edge_label(*target, &mut pending, &mut labels);
                 self.line(&format!("jmp {label}"));
+                self.emit_pending_edges(&pending)?;
             }
             Terminator::If {
                 cond,
@@ -1221,10 +1289,13 @@ impl FunctionEmitter<'_> {
                 let value = self.coerce_value(value, &MirType::Bool)?;
                 self.load_from(&slot_addr(value.offset), &value.ty)?;
                 self.line("test rax, rax");
-                let then_label = self.block_label(*then_block);
-                let else_label = self.block_label(*else_block);
+                let mut pending = Vec::new();
+                let mut labels = BTreeMap::new();
+                let then_label = self.target_edge_label(*then_block, &mut pending, &mut labels);
+                let else_label = self.target_edge_label(*else_block, &mut pending, &mut labels);
                 self.line(&format!("jne {then_label}"));
                 self.line(&format!("jmp {else_label}"));
+                self.emit_pending_edges(&pending)?;
             }
             Terminator::SwitchInt {
                 discr,
@@ -1232,15 +1303,20 @@ impl FunctionEmitter<'_> {
                 otherwise,
             } => {
                 let value = self.eval_operand(discr)?;
+                let discr_ty = value.ty.clone();
                 self.load_from(&slot_addr(value.offset), &value.ty)?;
+                let mut pending = Vec::new();
+                let mut labels = BTreeMap::new();
                 for (case, target) in targets {
-                    self.line(&format!("movabs rcx, 0x{:016x}", *case as u64));
+                    let case = switch_case_value(*case, &discr_ty)?;
+                    self.line(&format!("movabs rcx, 0x{case:016x}"));
                     self.line("cmp rax, rcx");
-                    let label = self.block_label(*target);
+                    let label = self.target_edge_label(*target, &mut pending, &mut labels);
                     self.line(&format!("je {label}"));
                 }
-                let label = self.block_label(*otherwise);
+                let label = self.target_edge_label(*otherwise, &mut pending, &mut labels);
                 self.line(&format!("jmp {label}"));
+                self.emit_pending_edges(&pending)?;
             }
             Terminator::Return(value) => {
                 if matches!(self.function.return_ty, MirType::Unit | MirType::Never) {
@@ -1265,37 +1341,71 @@ impl FunctionEmitter<'_> {
         Ok(())
     }
 
-    fn materialize_phi_edges(&mut self, terminator: &Terminator) -> Result<(), X64Error> {
-        for target in terminator_targets(terminator) {
-            let Some(block) = self.function.blocks.get(target) else {
-                continue;
+    fn target_edge_label(
+        &mut self,
+        target: BlockId,
+        pending: &mut Vec<(String, BlockId)>,
+        labels: &mut BTreeMap<BlockId, String>,
+    ) -> String {
+        if let Some(label) = labels.get(&target) {
+            return label.clone();
+        }
+        if self.phi_edges_for(target).is_empty() {
+            return self.block_label(target);
+        }
+        let label = self.fresh_label();
+        labels.insert(target, label.clone());
+        pending.push((label.clone(), target));
+        label
+    }
+
+    fn emit_pending_edges(&mut self, pending: &[(String, BlockId)]) -> Result<(), X64Error> {
+        for (label, target) in pending {
+            self.emit_phi_edge_trampoline(label, *target)?;
+        }
+        Ok(())
+    }
+
+    fn phi_edges_for(&self, target: BlockId) -> Vec<(Place, Operand)> {
+        let Some(block) = self.function.blocks.get(target) else {
+            return Vec::new();
+        };
+        let mut edges = Vec::new();
+        for statement in &block.statements {
+            let Statement::Assign {
+                place,
+                value: Rvalue::Phi(incoming),
+                ..
+            } = statement
+            else {
+                break;
             };
-            let mut work = Vec::new();
-            for statement in &block.statements {
-                let Statement::Assign {
-                    place,
-                    value: Rvalue::Phi(edges),
-                    ..
-                } = statement
-                else {
-                    break;
-                };
-                work.push((place.clone(), edges.clone()));
-            }
-            for (place, edges) in work {
-                let Some((_, operand)) = edges
-                    .iter()
-                    .find(|(edge_pred, _)| *edge_pred == self.current_block)
-                else {
-                    continue;
-                };
-                let dest_ty = self.place_type(&place)?;
-                let value = self.eval_operand(operand)?;
-                let value = self.coerce_value(value, &dest_ty)?;
-                let dest = self.place_slot(&place)?;
-                self.copy_slot(value.offset, dest, &dest_ty)?;
+            if let Some((_, operand)) = incoming
+                .iter()
+                .find(|(edge_pred, _)| *edge_pred == self.current_block)
+            {
+                edges.push((place.clone(), operand.clone()));
             }
         }
+        edges
+    }
+
+    fn emit_phi_edge_trampoline(&mut self, label: &str, target: BlockId) -> Result<(), X64Error> {
+        self.label(label);
+        let edges = self.phi_edges_for(target);
+        let mut prepared = Vec::with_capacity(edges.len());
+        for (place, operand) in edges {
+            let dest_ty = self.place_type(&place)?;
+            let value = self.eval_operand(&operand)?;
+            let value = self.coerce_value(value, &dest_ty)?;
+            let dest = self.place_slot(&place)?;
+            prepared.push((value.offset, dest, dest_ty));
+        }
+        for (source, dest, ty) in prepared {
+            self.copy_slot(source, dest, &ty)?;
+        }
+        let target_label = self.block_label(target);
+        self.line(&format!("jmp {target_label}"));
         Ok(())
     }
 
@@ -1491,37 +1601,32 @@ fn slot_addr(offset: usize) -> String {
     format!("[rbp - {offset}]")
 }
 
-fn terminator_targets(terminator: &Terminator) -> Vec<BlockId> {
-    let mut targets = Vec::new();
-    match terminator {
-        Terminator::Goto(target) => targets.push(*target),
-        Terminator::If {
-            then_block,
-            else_block,
-            ..
-        } => {
-            targets.push(*then_block);
-            if *else_block != *then_block {
-                targets.push(*else_block);
+fn switch_case_value(case: i64, ty: &MirType) -> Result<u64, X64Error> {
+    match ty {
+        MirType::Bool => Ok(u64::from(case != 0)),
+        MirType::Char => Ok(u64::from(case as u32)),
+        MirType::Int { signed, bits } => {
+            let bits = *bits;
+            if !matches!(bits, 8 | 16 | 32 | 64) {
+                return Err(X64Error::Unsupported(format!(
+                    "switch on `{ty}` is not supported by the x86-64 backend yet"
+                )));
             }
+            let raw = case as u64;
+            if bits == 64 {
+                return Ok(raw);
+            }
+            let mask = (1u64 << bits) - 1;
+            let mut value = raw & mask;
+            if *signed && (value & (1u64 << (bits - 1))) != 0 {
+                value |= !mask;
+            }
+            Ok(value)
         }
-        Terminator::SwitchInt {
-            targets: cases,
-            otherwise,
-            ..
-        } => {
-            for (_, target) in cases {
-                if !targets.contains(target) {
-                    targets.push(*target);
-                }
-            }
-            if !targets.contains(otherwise) {
-                targets.push(*otherwise);
-            }
-        }
-        Terminator::Return(_) | Terminator::Unreachable => {}
+        other => Err(X64Error::Unsupported(format!(
+            "switch on `{other}` is not supported by the x86-64 backend yet"
+        ))),
     }
-    targets
 }
 
 fn describe_projection(projection: &Projection) -> &'static str {
