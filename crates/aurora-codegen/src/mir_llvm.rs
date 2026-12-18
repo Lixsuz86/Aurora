@@ -822,7 +822,12 @@ impl FunctionGen<'_> {
         let target = if dest_ty.is_numeric() {
             dest_ty.clone()
         } else {
-            MirType::promote_numeric(&left_ty, &right_ty)
+            let promoted = MirType::promote_numeric(&left_ty, &right_ty);
+            if promoted == MirType::Unknown && left_ty == right_ty {
+                left_ty.clone()
+            } else {
+                promoted
+            }
         };
 
         match target {
@@ -856,6 +861,23 @@ impl FunctionGen<'_> {
                 }
                 _ => Err(CodegenError::Unsupported(format!(
                     "operator `{}` is not defined for `bool`",
+                    op.as_str()
+                ))),
+            },
+            MirType::Char => match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let left = self.coerce(left_value, &left_ty, &MirType::Char)?;
+                    let right = self.coerce(right_value, &right_ty, &MirType::Char)?;
+                    let temp = self.temp();
+                    let instruction = if op == BinOp::Eq { "eq" } else { "ne" };
+                    let _ = writeln!(
+                        self.body,
+                        "  {temp} = icmp {instruction} i32 {left}, {right}"
+                    );
+                    Ok((temp, MirType::Bool))
+                }
+                _ => Err(CodegenError::Unsupported(format!(
+                    "operator `{}` is not defined for `char`",
                     op.as_str()
                 ))),
             },
@@ -1598,6 +1620,11 @@ impl FunctionGen<'_> {
                 let _ = writeln!(self.body, "  {temp} = zext i1 {value} to i{bits}");
                 Ok(temp)
             }
+            (MirType::Bool, MirType::Char) => {
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = zext i1 {value} to i32");
+                Ok(temp)
+            }
             (MirType::Bool, MirType::Float { .. }) => {
                 let float_ty = llvm_value_type(self.module, to)?;
                 let wide = self.temp();
@@ -1669,6 +1696,12 @@ impl FunctionGen<'_> {
                     self.body,
                     "  {temp} = {instruction} {from_llvm} {value} to i{bits}"
                 );
+                Ok(temp)
+            }
+            (MirType::Float { .. }, MirType::Char) => {
+                let from_llvm = llvm_value_type(self.module, from)?;
+                let temp = self.temp();
+                let _ = writeln!(self.body, "  {temp} = fptoui {from_llvm} {value} to i32");
                 Ok(temp)
             }
             (
@@ -1743,6 +1776,7 @@ impl FunctionGen<'_> {
             (MirType::String, MirType::Float { .. }) => {
                 self.runtime_cast(value, from, to, "av_cast_float")
             }
+            (MirType::String, MirType::Char) => self.runtime_cast(value, from, to, "av_cast_int"),
             _ => Err(CodegenError::Unsupported(format!(
                 "cannot convert `{from}` to `{to}` in the MIR native backend"
             ))),

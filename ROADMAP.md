@@ -189,7 +189,13 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   `av_*` runtime sınırı, `clang` ile assemble/link hattı,
   `aurora aot --backend x64` + `--emit-asm`, LLVM/x64 diferansiyel test
   iskeleti.
-- [ ] P2.2: Skaler kapsamın derinleştirilmesi ve kontrol akışı uç durumları.
+- [x] P2.2: Skaler kapsamın derinleştirilmesi ve kontrol akışı uç durumları:
+  tamsayı genişlikleri/wrap/unsigned bölme-kalan, kaydırmalar, bit işlemleri,
+  `char`/`bool` karşılaştırma-cast-match, `f32`/`f64` `%`/`**`/NaN ve
+  float→tamsayı cast'leri, kısa devre mantık, `if`/`match`/döngü kenar
+  durumları, Phi kenar trampolineleri (paralel kopya), çoklu argüman ABI,
+  string birleştirme/cast'leri ve `math.*`/`bit.*`/`str.*` native'leri;
+  char literal desenleri parser'da, CLI parse hata raporlaması düzeltildi.
 - [ ] P2.3: Aggregate (struct/enum/tuple/array) ve bellek/deref lowering'ı.
 - [ ] P2.4: Closure, protokol dispatch ve intrinsics.
 - [ ] P2.5: Linear-scan register allocation ve peephole iyileştirmeleri.

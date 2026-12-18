@@ -111,15 +111,17 @@ fn test_cli_check_json_reports_success() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"ok\":true"), "unexpected JSON: {stdout}");
-    assert!(stdout.contains("\"errors\":[]"), "unexpected JSON: {stdout}");
+    assert!(
+        stdout.contains("\"errors\":[]"),
+        "unexpected JSON: {stdout}"
+    );
 }
 
 #[test]
 fn test_cli_check_json_reports_errors() {
     let bin = get_aurora_bin();
     let path = std::env::temp_dir().join(format!("aurora_check_json_{}.au", std::process::id()));
-    fs::write(&path, "def main() {\n    let x = \"unterminated\n}\n")
-        .expect("write temp source");
+    fs::write(&path, "def main() {\n    let x = \"unterminated\n}\n").expect("write temp source");
 
     let output = Command::new(bin)
         .arg("check")
@@ -151,7 +153,10 @@ fn test_cli_fmt_check_json() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"ok\":true"), "unexpected JSON: {stdout}");
-    assert!(stdout.contains("\"formatted\":true"), "unexpected JSON: {stdout}");
+    assert!(
+        stdout.contains("\"formatted\":true"),
+        "unexpected JSON: {stdout}"
+    );
 }
 
 #[test]
@@ -172,9 +177,18 @@ fn test_cli_migrate_rewrites_legacy_syntax() {
     assert!(migrate.status.success());
 
     let migrated = fs::read_to_string(&path).expect("read migrated source");
-    assert!(migrated.contains("def main()"), "migration output: {migrated}");
-    assert!(migrated.contains("var total = 1"), "migration output: {migrated}");
-    assert!(!migrated.contains("let mut"), "migration output: {migrated}");
+    assert!(
+        migrated.contains("def main()"),
+        "migration output: {migrated}"
+    );
+    assert!(
+        migrated.contains("var total = 1"),
+        "migration output: {migrated}"
+    );
+    assert!(
+        !migrated.contains("let mut"),
+        "migration output: {migrated}"
+    );
     assert!(!migrated.contains(';'), "migration output: {migrated}");
 
     let check = Command::new(bin)
@@ -210,7 +224,10 @@ fn test_cli_migrate_check_reports_pending_work() {
     assert!(!output.status.success());
     assert_eq!(original, "fn main() {\n}\n", "check mode must not write");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("\"changed\":true"), "unexpected JSON: {stdout}");
+    assert!(
+        stdout.contains("\"changed\":true"),
+        "unexpected JSON: {stdout}"
+    );
 }
 
 #[test]
@@ -261,7 +278,6 @@ fn test_cli_repl_persists_symbols_and_prints_expression_results() {
         "REPL did not preserve symbols / print expression value:\n{stdout}"
     );
 }
-
 
 #[test]
 fn test_cli_aot_mir_backend_runs_and_matches_vm() {
@@ -419,4 +435,133 @@ fn test_cli_aot_x64_emit_asm() {
 
     let _ = fs::remove_file(&exe);
     let _ = fs::remove_file(&asm);
+}
+
+#[test]
+fn test_cli_aot_x64_matches_mir_on_scalar_edge_cases() {
+    let bin = get_aurora_bin();
+    if aurora_x64::find_clang().is_none() {
+        eprintln!("clang not available; skipping x64/MIR parity CLI test");
+        return;
+    }
+
+    let pid = std::process::id();
+    let source = std::env::temp_dir().join(format!("aurora_cli_x64_mir_edges_{pid}.au"));
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let x64_exe = std::env::temp_dir().join(format!("aurora_cli_edges_x64_{pid}{ext}"));
+    let mir_exe = std::env::temp_dir().join(format!("aurora_cli_edges_mir_{pid}{ext}"));
+    let code = r#"
+def classify(n: i64) -> string {
+    match n {
+        0 => "zero"
+        1 => "one"
+        _ => "many"
+    }
+}
+
+def char_class(c: char) -> string {
+    match c {
+        'A' => "alpha"
+        _ => "other"
+    }
+}
+
+def pick(c: bool, x: i64, y: i64) -> i64 {
+    if c { x } else { y }
+}
+
+def main() {
+    var a = 1
+    var b = 2
+    var i = 0
+    var acc = 0
+    while i < 4 {
+        let t = a
+        a = b
+        b = t
+        acc += pick(i == 2, a, b)
+        i += 1
+    }
+    let u8v: u8 = 250
+    let f: f32 = 2.5
+    let c: char = 'A'
+    println("edge:", a, b, acc, (u8v + 10) as i64, (f % 1.0 as f32) as f64)
+    println("char:", c == 'A', c != 'B', char_class('A'), char_class('B'))
+    println("match:", classify(0), classify(1), classify(9))
+    println("mix:", "n=" + 42, math.max(3, 7), bit.count_ones(0b1011_0110), str.char_at("aurora", 1), -7 % 3)
+}
+"#;
+    fs::write(&source, code).expect("write parity source");
+
+    for (backend, exe) in [("x64", &x64_exe), ("mir", &mir_exe)] {
+        let compile = Command::new(bin)
+            .arg("aot")
+            .arg(&source)
+            .arg("--backend")
+            .arg(backend)
+            .arg("-o")
+            .arg(exe)
+            .output()
+            .expect("Failed to execute aurora aot");
+        assert!(
+            compile.status.success(),
+            "{backend} AOT failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = Command::new(exe)
+            .output()
+            .expect("Failed to run AOT binary");
+        let _ = fs::remove_file(exe);
+        assert!(
+            run.status.success(),
+            "{backend} binary failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        let expected = "edge: 1 2 7 260 0.5\n\
+char: true true alpha other\n\
+match: zero one many\n\
+mix: n=42 7 5 u -1\n";
+        assert_eq!(stdout, expected, "{backend} backend output mismatch");
+    }
+    let _ = fs::remove_file(&source);
+}
+
+#[test]
+fn test_cli_reports_syntax_errors_for_check_and_aot() {
+    let bin = get_aurora_bin();
+    let pid = std::process::id();
+    let source = std::env::temp_dir().join(format!("aurora_cli_bad_syntax_{pid}.au"));
+    let exe = std::env::temp_dir().join(format!(
+        "aurora_cli_bad_syntax_{pid}{}",
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    fs::write(&source, "def main( {\n    println(\"x\")\n}\n").expect("write bad syntax source");
+
+    for args in [
+        vec!["check".to_string(), source.to_string_lossy().into_owned()],
+        vec![
+            "aot".to_string(),
+            source.to_string_lossy().into_owned(),
+            "--backend".to_string(),
+            "x64".to_string(),
+            "-o".to_string(),
+            exe.to_string_lossy().into_owned(),
+        ],
+    ] {
+        let output = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("Failed to execute aurora CLI");
+        assert!(!output.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Unexpected token") || stderr.contains("Parse error"),
+            "stderr should report syntax error for {args:?}: {stderr}"
+        );
+    }
+    assert!(!exe.exists(), "syntax error must not produce an executable");
+
+    let _ = fs::remove_file(&source);
+    let _ = fs::remove_file(&exe);
 }

@@ -859,6 +859,24 @@ impl Signatures {
         }
     }
 
+    /// Returns the result type of stdlib calls whose return type depends on
+    /// their argument types (`math.abs`, `math.min`, `math.max`), even though
+    /// the runtime represents integer and float values polymorphically.
+    fn dynamic_builtin_return(name: &str, arg_types: &[MirType]) -> Option<MirType> {
+        match name {
+            "math.abs" | "math.min" | "math.max" | "abs" => {
+                if arg_types.iter().any(MirType::is_float) {
+                    Some(MirType::f64())
+                } else if arg_types.contains(&MirType::Unknown) {
+                    None
+                } else {
+                    Some(MirType::i64())
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn builtin_return(name: &str) -> Option<MirType> {
         match name {
             "println" | "print" | "assert" | "assert_eq" | "panic" | "exit" | "time.sleep_ms"
@@ -871,8 +889,10 @@ impl Signatures {
             | "math.log" | "math.exp" | "math.rand" | "ptr.read_f64" | "read_f64"
             | "str.parse_float" => Some(MirType::f64()),
             "str.trim" | "str.upper" | "str.lower" | "str.replace" | "str.join"
-            | "str.substring" | "str.repeat" | "str.from" | "str.lines" | "cpu.arch" | "cpu.os"
-            | "bit.to_hex" | "ptr.read_cstr" | "read_cstr" => Some(MirType::String),
+            | "str.substring" | "str.repeat" | "str.from" | "str.lines" | "str.char_at"
+            | "cpu.arch" | "cpu.os" | "bit.to_hex" | "ptr.read_cstr" | "read_cstr" => {
+                Some(MirType::String)
+            }
             "str.contains" | "str.starts_with" | "str.ends_with" | "str.is_empty"
             | "ptr.is_null" | "is_null" | "array.contains" => Some(MirType::Bool),
             "str.parse_int" | "cpu.cores" | "cpu.page_size" | "bit.count_ones"
@@ -2450,6 +2470,24 @@ impl<'sig, 'ast> FunctionLowerer<'sig, 'ast> {
             _ => {
                 let left_ty = self.type_of_expr(left);
                 let right_ty = self.type_of_expr(right);
+                if op == BinaryOp::Add
+                    && (left_ty == MirType::String || right_ty == MirType::String)
+                {
+                    let left_operand = self.lower_string_concat_operand(left, &left_ty);
+                    let right_operand = self.lower_string_concat_operand(right, &right_ty);
+                    if let Some(op) = binary_op(op) {
+                        self.assign(
+                            expr.span,
+                            dest,
+                            Rvalue::Binary {
+                                op,
+                                left: left_operand,
+                                right: right_operand,
+                            },
+                        );
+                    }
+                    return;
+                }
                 let operand_ty = MirType::promote_numeric(&left_ty, &right_ty);
                 let left_operand = self.lower_operand(left, operand_ty.clone());
                 let right_operand = self.lower_operand(right, operand_ty);
@@ -2471,6 +2509,24 @@ impl<'sig, 'ast> FunctionLowerer<'sig, 'ast> {
                 }
             }
         }
+    }
+
+    fn lower_string_concat_operand(&mut self, expr: &Expr, ty: &MirType) -> Operand {
+        if *ty == MirType::String || *ty == MirType::Unknown {
+            return self.lower_operand(expr, MirType::String);
+        }
+        let source = self.temp("concat_part", ty.clone());
+        self.lower_expr(expr, source.clone());
+        let cast = self.temp("concat_str", MirType::String);
+        self.assign(
+            expr.span,
+            cast.clone(),
+            Rvalue::Cast {
+                operand: Operand::Copy(source),
+                target: MirType::String,
+            },
+        );
+        Operand::Copy(cast)
     }
 
     fn lower_logical(
@@ -4055,7 +4111,17 @@ impl<'sig, 'ast> FunctionLowerer<'sig, 'ast> {
                         left_ty
                     }
                 }
-                _ => MirType::promote_numeric(&self.type_of_expr(left), &self.type_of_expr(right)),
+                _ => {
+                    let left_ty = self.type_of_expr(left);
+                    let right_ty = self.type_of_expr(right);
+                    if matches!(op, BinaryOp::Add)
+                        && (left_ty == MirType::String || right_ty == MirType::String)
+                    {
+                        MirType::String
+                    } else {
+                        MirType::promote_numeric(&left_ty, &right_ty)
+                    }
+                }
             },
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::Neg | UnaryOp::BitNot => self.type_of_expr(operand),
@@ -4260,6 +4326,7 @@ impl<'sig, 'ast> FunctionLowerer<'sig, 'ast> {
                 let name = format!("{module_path}.{}", member.name);
                 return generic_return(&name)
                     .or_else(|| self.signatures.function_return(&name))
+                    .or_else(|| Signatures::dynamic_builtin_return(&name, &arg_types))
                     .or_else(|| Signatures::builtin_return(&name))
                     .unwrap_or(MirType::Unknown);
             }
@@ -4290,6 +4357,7 @@ impl<'sig, 'ast> FunctionLowerer<'sig, 'ast> {
             .unwrap_or_default();
         generic_return(&name)
             .or_else(|| self.signatures.function_return(&name))
+            .or_else(|| Signatures::dynamic_builtin_return(&name, &arg_types))
             .or_else(|| Signatures::builtin_return(&name))
             .unwrap_or(MirType::Unknown)
     }
