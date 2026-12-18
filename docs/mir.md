@@ -271,18 +271,47 @@ P2.2 dilimi skaler kapsamı ve kontrol akışı uç durumlarını derinleştirir
   kontrol akışı kenar durumlarını çalıştırır; CLI testi x64 ile MIR çıktısını
   karşılaştırır ve sözdizimi hatalarının raporlandığını doğrular.
 
-Kapsam dışı MIR yapıları (aggregate'ler, bellek projeksiyonları, closure,
-protokol, intrinsics, register allocation) açık `Unsupported` hatalarıyla
-raporlanır ve sonraki P2 dilimlerinde ele alınır. Tamsayı `**` iki backend'de
-de henüz desteklenmez; VM'in bilinen skalar sapmaları (ör. `char`
-yazdırma/cast, `u8` trunc, float `%`) x64/LLVM hattında görülmez.
+P2.3 dilimi aggregate (struct/enum/tuple/array) ve bellek/deref lowering'ını
+ekler:
+
+- **Layout**: `layout.rs` struct/tuple/sabit array/enum boyut ve hizalamalarını
+  modül tanımlarından hesaplar; `sizeof`/`alignof` LLVM ile paritedir. Enum
+  düzeni `{ i32 tag, [N x i64] payload }` şeklindedir; payload alanları
+  `bool`/`char`/`string`/pointer/≤64-bit tamsayı/`f32`/`f64` kelimeleriyle
+  sınırlıdır, aggregate payload'lar `Unsupported` raporlar.
+- **Aggregate değerler ve projeksiyonlar**: struct/tuple/sabit array/enum
+  kurulumları ile alan/indeks erişimleri frame slot'larında inline tutulur;
+  aggregate atamaları, argümanları ve sabit array kopyaları register tabanlı
+  `memcpy` yardımcılarıyla taşınır. Aggregate parametreler çağıranda slot
+  adresiyle geçirilir; aggregate dönüşler Win64 sret gizli pointer'ını (`r10`)
+  kullanır. Enum `match`'i etiketi `movsxd` ile okuyan `discriminant`,
+  `Downcast`, payload field/index projeksiyonları, struct/tuple-tipli
+  varyantlar ve guard'lı desen bağlamaları desteklenir.
+- **Dinamik array ve bellek**: `[T]` dinamik array'leri runtime
+  `av_array_boxed_new`/`av_copy` sınırıyla kutulanır; `push`, `len`, `arr[i]`
+  okuma/yazma ve `for` iterasyonu desteklenir. `mem.alloc::<T>`/`mem.free` ve
+  `alloc`/`free` `av_native_alloc`/`av_native_free` üzerinden çalışır; `ptr.*`
+  ham bellek erişimi, `AddressOf`, `ref`/`ref mut` ve `UnOp::Deref`/
+  `Projection::Deref` lowering'ı eklenmiştir.
+- **Testler**: x64 entegrasyon testleri struct/enum/tuple/sabit ve dinamik
+  array'leri, mixed-tipli aggregate'leri, `sizeof`/`alignof` değerlerini, sret
+  ve çoklu aggregate argümanlarını, `mem.alloc`/`mem.free`/`ptr.*` ve
+  `ref`/`ref mut` erişimlerini çalıştırır ve üretilen assembly'de aggregate/
+  bellek lowering'ını doğrular.
+
+Kapsam dışı MIR yapıları (closure'lar, protokol dispatch'i,
+intrinsics/`Callee::Intrinsic`, aggregate enum payload'ları, `Constant::Nil`
+ve register allocation) açık `Unsupported` hatalarıyla raporlanır ve sonraki
+P2 dilimlerinde ele alınır. Tamsayı `**` iki backend'de de henüz desteklenmez;
+VM'in bilinen skalar sapmaları (ör. `char` yazdırma/cast, `u8` trunc, float
+`%`) x64/LLVM hattında görülmez.
 
 ## Sonraki adım
 
-P1, P2.1 ve P2.2 tamamlandı. Sonraki adımlar:
+P1, P2.1, P2.2 ve P2.3 tamamlandı. Sonraki adımlar:
 
-1. P2.3–P2.6: aggregate/bellek, closure/protokol ve intrinsics, register
-   allocation, object üretimi ve parite.
+1. P2.4–P2.6: closure/protokol ve intrinsics, register allocation/peephole,
+   object üretimi ve parite.
 2. `--backend mir` / `--backend x64` yollarını varsayılan yapmadan önce kapsam
    paritesi ve bilinen front-end/VM farklarının kapatılması.
 

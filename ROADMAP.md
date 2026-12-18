@@ -196,7 +196,13 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   durumları, Phi kenar trampolineleri (paralel kopya), çoklu argüman ABI,
   string birleştirme/cast'leri ve `math.*`/`bit.*`/`str.*` native'leri;
   char literal desenleri parser'da, CLI parse hata raporlaması düzeltildi.
-- [ ] P2.3: Aggregate (struct/enum/tuple/array) ve bellek/deref lowering'ı.
+- [x] P2.3: Aggregate (struct/enum/tuple/array) ve bellek/deref lowering'ı:
+  modül-duyarlı yapı/enum hizalaması (`sizeof`/`alignof` dahil), struct/tuple/
+  sabit-array kopyalama ve projeksiyonları, enum etiketi/payload kelimeleri,
+  struct/tuple-tipli varyantlar, `match` downcast/guard/desen bağlamaları,
+  aggregate parametre/dönüş (Win64 sret) ABI'sı, `[T]` dinamik array'leri
+  (`push`/`len`/indeks), `mem.alloc::<T>`/`mem.free`, `alloc`/`free`,
+  `ptr.*` ham bellek erişimi, `AddressOf`/`ref`/`ref mut` ve `Deref`.
 - [ ] P2.4: Closure, protokol dispatch ve intrinsics.
 - [ ] P2.5: Linear-scan register allocation ve peephole iyileştirmeleri.
 - [ ] P2.6: Object üretimi, toolchain bağımsızlığı, LLVM paritesi ve

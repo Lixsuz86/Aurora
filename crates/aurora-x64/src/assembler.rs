@@ -16,6 +16,48 @@ struct ValueSlot {
     ty: MirType,
 }
 
+/// Address of a MIR place during code generation.
+///
+/// `Frame` refers directly to a frame slot (`[rbp - offset]`); `Pointer`
+/// refers to an 8-byte frame slot that holds the runtime address.
+#[derive(Debug, Clone, Copy)]
+enum PlaceAddr {
+    Frame(usize),
+    Pointer(usize),
+}
+
+fn is_aggregate_value(ty: &MirType) -> bool {
+    matches!(
+        ty,
+        MirType::Struct(_)
+            | MirType::Enum(_)
+            | MirType::Tuple(_)
+            | MirType::Array { size: Some(_), .. }
+    )
+}
+
+fn is_supported_scalar(ty: &MirType) -> bool {
+    match ty {
+        MirType::Bool
+        | MirType::Char
+        | MirType::String
+        | MirType::Ptr { .. }
+        | MirType::Array { size: None, .. } => true,
+        MirType::Int { bits, .. } => matches!(*bits, 8 | 16 | 32 | 64),
+        MirType::Float { bits } => matches!(*bits, 32 | 64),
+        _ => false,
+    }
+}
+
+fn is_word_representable(ty: &MirType) -> bool {
+    match ty {
+        MirType::Bool | MirType::Char | MirType::String | MirType::Ptr { .. } => true,
+        MirType::Int { bits, .. } => *bits <= 64,
+        MirType::Float { bits } => *bits == 32 || *bits == 64,
+        _ => false,
+    }
+}
+
 /// Generates x86-64 assembly for the whole module.
 pub fn generate_assembly(module: &Module) -> Result<String, X64Error> {
     let mut strings = Vec::new();
@@ -43,6 +85,7 @@ pub fn generate_assembly(module: &Module) -> Result<String, X64Error> {
             current_block: 0,
             max_stack_args: 0,
             label_counter: 0,
+            sret_slot: None,
         };
         assembly.push_str(&emitter.emit()?);
         assembly.push('\n');
@@ -118,11 +161,16 @@ struct FunctionEmitter<'a> {
     current_block: BlockId,
     max_stack_args: usize,
     label_counter: usize,
+    /// Frame slot holding the hidden aggregate return pointer (passed in r10).
+    sret_slot: Option<usize>,
 }
 
 impl FunctionEmitter<'_> {
     fn emit(mut self) -> Result<String, X64Error> {
         self.declare_locals()?;
+        if let Some(sret_slot) = self.sret_slot {
+            self.line(&format!("mov qword ptr [rbp - {sret_slot}], r10"));
+        }
         self.store_parameters()?;
 
         let entry_label = self.block_label(self.function.entry);
@@ -171,14 +219,34 @@ impl FunctionEmitter<'_> {
                 self.local_slots.push(None);
                 continue;
             }
-            if !layout::is_scalar_value_type(&local.ty) {
+            let Some(layout) = layout::layout_of(self.module, &local.ty) else {
+                return Err(X64Error::Unsupported(format!(
+                    "local `{}` (_{index}) of type `{}` has no finite native layout",
+                    local.name, local.ty
+                )));
+            };
+            if !is_aggregate_value(&local.ty) && !is_supported_scalar(&local.ty) {
                 return Err(X64Error::Unsupported(format!(
                     "local `{}` (_{index}) of type `{}` is not supported by the x86-64 backend yet",
                     local.name, local.ty
                 )));
             }
-            let slot = self.alloc_slot(8, 8);
+            let (size, align) = if is_aggregate_value(&local.ty) {
+                (
+                    usize::try_from(layout.size).unwrap_or(usize::MAX).max(1),
+                    usize::try_from(layout.align.max(1)).unwrap_or(1),
+                )
+            } else {
+                // Scalar locals keep an 8-byte canonical slot even when their
+                // storage width is smaller; aggregate fields use exact layout.
+                (8, 8)
+            };
+            let slot = self.alloc_slot(size, align);
             self.local_slots.push(Some(slot));
+        }
+        if is_aggregate_value(&self.function.return_ty) {
+            let slot = self.alloc_slot(8, 8);
+            self.sret_slot = Some(slot);
         }
         Ok(())
     }
@@ -190,6 +258,23 @@ impl FunctionEmitter<'_> {
                 continue;
             }
             let slot = self.local_slot(*param)?;
+            if is_aggregate_value(&ty) {
+                if index < 4 {
+                    let reg = abi::INT_ARG_REGS[index];
+                    self.line(&format!("mov r10, {reg}"));
+                } else {
+                    let offset = abi::incoming_stack_arg_offset(index);
+                    self.line(&format!("mov r10, qword ptr [rbp + {offset}]"));
+                }
+                self.line(&format!("lea r11, [rbp - {slot}]"));
+                let size = layout::size_of(self.module, &ty).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "parameter of type `{ty}` has no finite native layout"
+                    ))
+                })?;
+                self.emit_memcpy_regs(size);
+                continue;
+            }
             let addr = slot_addr(slot);
             if layout::is_float(&ty) {
                 if index < 4 {
@@ -244,8 +329,7 @@ impl FunctionEmitter<'_> {
         }
 
         let result = self.eval_rvalue_to_slot(value, &dest_ty)?;
-        let dest = self.place_slot(place)?;
-        self.copy_slot(result.offset, dest, &dest_ty)
+        self.store_value_to_place(&result, &dest_ty, place)
     }
 
     fn eval_rvalue_to_slot(
@@ -253,10 +337,26 @@ impl FunctionEmitter<'_> {
         value: &Rvalue,
         dest_ty: &MirType,
     ) -> Result<ValueSlot, X64Error> {
-        if !layout::is_scalar_value_type(dest_ty) {
+        if matches!(dest_ty, MirType::Unit | MirType::Never) {
+            return Ok(ValueSlot {
+                offset: 0,
+                ty: MirType::Unit,
+            });
+        }
+        let Some(layout) = layout::layout_of(self.module, dest_ty) else {
             return Err(X64Error::Unsupported(format!(
-                "values of type `{dest_ty}` are not supported by the x86-64 backend yet"
+                "values of type `{dest_ty}` have no finite native layout"
             )));
+        };
+        if is_aggregate_value(dest_ty) {
+            let size = usize::try_from(layout.size).unwrap_or(usize::MAX).max(1);
+            let align = usize::try_from(layout.align.max(1)).unwrap_or(1);
+            let slot = self.alloc_slot(size, align);
+            self.emit_aggregate_value_into_slot(value, dest_ty, slot)?;
+            return Ok(ValueSlot {
+                offset: slot,
+                ty: dest_ty.clone(),
+            });
         }
         let slot = self.alloc_slot(8, 8);
         self.emit_rvalue_result(value, dest_ty)?;
@@ -265,6 +365,242 @@ impl FunctionEmitter<'_> {
             offset: slot,
             ty: dest_ty.clone(),
         })
+    }
+
+    fn emit_aggregate_value_into_slot(
+        &mut self,
+        value: &Rvalue,
+        dest_ty: &MirType,
+        dest_slot: usize,
+    ) -> Result<(), X64Error> {
+        match value {
+            Rvalue::Use(operand) => {
+                let value = self.eval_operand(operand)?;
+                let value = self.coerce_value(value, dest_ty)?;
+                let size = layout::size_of(self.module, dest_ty).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "values of type `{dest_ty}` have no finite native layout"
+                    ))
+                })?;
+                self.copy_slot_memory_to_frame(&value, dest_slot, size);
+                Ok(())
+            }
+            Rvalue::Call { callee, args } => {
+                self.emit_call_aggregate(callee, args, dest_ty, dest_slot)
+            }
+            Rvalue::Aggregate { kind, fields } => {
+                self.emit_aggregate_into_slot(kind, fields, dest_ty, dest_slot)
+            }
+            Rvalue::Unary {
+                op: UnOp::Deref,
+                operand,
+            } => {
+                let pointer = self.eval_operand(operand)?;
+                let MirType::Ptr { inner, .. } = &pointer.ty else {
+                    return Err(X64Error::Unsupported(format!(
+                        "cannot dereference MIR type `{}`",
+                        pointer.ty
+                    )));
+                };
+                if **inner != *dest_ty {
+                    return Err(X64Error::Unsupported(format!(
+                        "dereferencing `{}` produces `{inner}`, expected `{dest_ty}`",
+                        pointer.ty
+                    )));
+                }
+                let size = layout::size_of(self.module, dest_ty).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "values of type `{dest_ty}` have no finite native layout"
+                    ))
+                })?;
+                self.load_from(&slot_addr(pointer.offset), &pointer.ty)?;
+                self.line("mov r10, rax");
+                self.line(&format!("lea r11, [rbp - {dest_slot}]"));
+                self.emit_memcpy_regs(size);
+                Ok(())
+            }
+            other => Err(X64Error::Unsupported(format!(
+                "cannot assign {} to a value of type `{dest_ty}` in the x86-64 backend yet",
+                describe_rvalue(other)
+            ))),
+        }
+    }
+
+    fn emit_aggregate_into_slot(
+        &mut self,
+        kind: &AggregateKind,
+        fields: &[Operand],
+        dest_ty: &MirType,
+        dest_slot: usize,
+    ) -> Result<(), X64Error> {
+        match (kind, dest_ty) {
+            (AggregateKind::Struct(name), MirType::Struct(_)) => {
+                let definition = self.module.struct_def(name).ok_or_else(|| {
+                    X64Error::Unsupported(format!("unknown struct `{name}` in MIR"))
+                })?;
+                let field_count = definition.fields.len();
+                if fields.len() != field_count {
+                    return Err(X64Error::Unsupported(format!(
+                        "struct `{name}` expects {field_count} fields but got {}",
+                        fields.len()
+                    )));
+                }
+                for (index, field) in fields.iter().enumerate() {
+                    let (offset, field_ty) = layout::struct_field_offset(self.module, name, index)
+                        .ok_or_else(|| {
+                            X64Error::Unsupported(format!(
+                                "struct `{name}` has no finite layout for field {index}"
+                            ))
+                        })?;
+                    let value = self.eval_operand(field)?;
+                    let value = self.coerce_value(value, &field_ty)?;
+                    self.store_value_at_frame_offset(&value, dest_slot, offset, &field_ty)?;
+                }
+                Ok(())
+            }
+            (AggregateKind::Tuple, MirType::Tuple(items)) => {
+                let items = items.clone();
+                if fields.len() != items.len() {
+                    return Err(X64Error::Unsupported(format!(
+                        "tuple expects {} elements but got {}",
+                        items.len(),
+                        fields.len()
+                    )));
+                }
+                for (index, field) in fields.iter().enumerate() {
+                    let (offset, field_ty) = layout::tuple_field_offset(self.module, &items, index)
+                        .ok_or_else(|| {
+                            X64Error::Unsupported(format!(
+                                "tuple has no finite layout for element {index}"
+                            ))
+                        })?;
+                    let value = self.eval_operand(field)?;
+                    let value = self.coerce_value(value, &field_ty)?;
+                    self.store_value_at_frame_offset(&value, dest_slot, offset, &field_ty)?;
+                }
+                Ok(())
+            }
+            (
+                AggregateKind::Array,
+                MirType::Array {
+                    element,
+                    size: Some(size),
+                },
+            ) => {
+                if fields.len() != *size {
+                    return Err(X64Error::Unsupported(format!(
+                        "array expects {size} elements but got {}",
+                        fields.len()
+                    )));
+                }
+                let element_ty = (**element).clone();
+                let element_size = layout::size_of(self.module, &element_ty).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "array element type `{element_ty}` has no finite native layout"
+                    ))
+                })?;
+                for (index, field) in fields.iter().enumerate() {
+                    let offset = element_size
+                        .checked_mul(u64::try_from(index).map_err(|_| {
+                            X64Error::Unsupported("array index overflow".to_string())
+                        })?)
+                        .ok_or_else(|| {
+                            X64Error::Unsupported("array element offset overflow".to_string())
+                        })?;
+                    let value = self.eval_operand(field)?;
+                    let value = self.coerce_value(value, &element_ty)?;
+                    self.store_value_at_frame_offset(&value, dest_slot, offset, &element_ty)?;
+                }
+                Ok(())
+            }
+            (
+                AggregateKind::EnumVariant {
+                    enum_name, variant, ..
+                },
+                MirType::Enum(name),
+            ) if enum_name == name => {
+                let definition = self.module.enum_def(enum_name).ok_or_else(|| {
+                    X64Error::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                })?;
+                let tag = layout::enum_variant_index(definition, variant).ok_or_else(|| {
+                    X64Error::Unsupported(format!("enum `{enum_name}` has no variant `{variant}`"))
+                })?;
+                let payload_types =
+                    layout::enum_payload_types(definition, variant).ok_or_else(|| {
+                        X64Error::Unsupported(format!(
+                            "enum `{enum_name}` has no variant `{variant}`"
+                        ))
+                    })?;
+                if fields.len() != payload_types.len() {
+                    return Err(X64Error::Unsupported(format!(
+                        "variant `{enum_name}.{variant}` expects {} fields but got {}",
+                        payload_types.len(),
+                        fields.len()
+                    )));
+                }
+                for (index, (field, field_ty)) in fields.iter().zip(payload_types).enumerate() {
+                    if !is_word_representable(&field_ty) {
+                        return Err(X64Error::Unsupported(format!(
+                            "enum payload field of type `{field_ty}` is not supported by the x86-64 backend yet"
+                        )));
+                    }
+                    let value = self.eval_operand(field)?;
+                    let value = self.coerce_value(value, &field_ty)?;
+                    self.load_from(&slot_addr(value.offset), &field_ty)?;
+                    match &field_ty {
+                        MirType::Float { bits: 64 } => self.line("movq rax, xmm0"),
+                        MirType::Float { bits: 32 } => self.line("movd eax, xmm0"),
+                        _ => {}
+                    }
+                    let byte_offset = 8u64
+                        .checked_add(8u64.checked_mul(index as u64).ok_or_else(|| {
+                            X64Error::Unsupported("enum payload offset overflow".to_string())
+                        })?)
+                        .ok_or_else(|| {
+                            X64Error::Unsupported("enum payload offset overflow".to_string())
+                        })?;
+                    let addr = Self::frame_address_at_offset(dest_slot, byte_offset)?;
+                    self.line(&format!("mov qword ptr {addr}, rax"));
+                }
+                let tag_addr = Self::frame_address_at_offset(dest_slot, 0)?;
+                self.line(&format!("mov dword ptr {tag_addr}, {tag}"));
+                Ok(())
+            }
+            (AggregateKind::Range | AggregateKind::EnumVariant { .. }, _) => {
+                Err(X64Error::Unsupported(format!(
+                    "constructing {} is not supported by the x86-64 backend yet",
+                    describe_aggregate(kind)
+                )))
+            }
+            _ => Err(X64Error::Unsupported(format!(
+                "cannot construct {} as MIR type `{dest_ty}`",
+                describe_aggregate(kind)
+            ))),
+        }
+    }
+
+    fn emit_dynamic_array_aggregate(
+        &mut self,
+        fields: &[Operand],
+        element: &MirType,
+    ) -> Result<(), X64Error> {
+        let array_slot = self.alloc_slot(8, 8);
+        self.line(&format!("mov rcx, {}", fields.len()));
+        self.line("call av_array_boxed_new");
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(array_slot)));
+        for (index, field) in fields.iter().enumerate() {
+            let value = self.eval_operand(field)?;
+            let value = self.coerce_value(value, element)?;
+            let boxed = self.box_slot(&value)?;
+            self.line(&format!("mov rcx, qword ptr {}", slot_addr(array_slot)));
+            self.line(&format!("mov rdx, {index}"));
+            self.line("call av_array_boxed_slot");
+            self.line("mov rcx, rax");
+            self.line(&format!("lea rdx, [rbp - {boxed}]"));
+            self.line("call av_copy");
+        }
+        self.line(&format!("mov rax, qword ptr {}", slot_addr(array_slot)));
+        Ok(())
     }
 
     fn emit_rvalue_result(&mut self, value: &Rvalue, dest_ty: &MirType) -> Result<(), X64Error> {
@@ -291,30 +627,62 @@ impl FunctionEmitter<'_> {
                 self.coerce_result(target, dest_ty)
             }
             Rvalue::SizeOf(ty) => {
-                let size = layout::size_of(ty).ok_or_else(|| {
+                let size = layout::size_of(self.module, ty).ok_or_else(|| {
                     X64Error::Unsupported(format!("size_of(`{ty}`) is not supported yet"))
                 })?;
                 self.mov_imm64(size);
                 self.coerce_result(&MirType::i64(), dest_ty)
             }
             Rvalue::AlignOf(ty) => {
-                let align = layout::align_of(ty).ok_or_else(|| {
+                let align = layout::align_of(self.module, ty).ok_or_else(|| {
                     X64Error::Unsupported(format!("align_of(`{ty}`) is not supported yet"))
                 })?;
                 self.mov_imm64(align);
                 self.coerce_result(&MirType::i64(), dest_ty)
             }
             Rvalue::Phi(_) => Ok(()),
-            Rvalue::AddressOf { .. } => Err(X64Error::Unsupported(
-                "`ref` / address-of is not supported by the x86-64 backend yet".to_string(),
-            )),
-            Rvalue::Aggregate { kind, .. } => Err(X64Error::Unsupported(format!(
-                "aggregate construction ({}) is not supported by the x86-64 backend yet",
-                describe_aggregate(kind)
-            ))),
-            Rvalue::Discriminant(_) => Err(X64Error::Unsupported(
-                "enum discriminant reads are not supported by the x86-64 backend yet".to_string(),
-            )),
+            Rvalue::AddressOf { place, mutable } => {
+                let (addr, place_ty) = self.resolve_place(place)?;
+                self.materialize_address(addr, "rax");
+                let pointer_ty = MirType::Ptr {
+                    inner: Box::new(place_ty),
+                    mutable: *mutable,
+                };
+                self.coerce_result(&pointer_ty, dest_ty)
+            }
+            Rvalue::Discriminant(place) => {
+                let (addr, place_ty) = self.resolve_place(place)?;
+                if !matches!(place_ty, MirType::Enum(_)) {
+                    return Err(X64Error::Unsupported(format!(
+                        "cannot read the discriminant of MIR type `{place_ty}`"
+                    )));
+                }
+                match addr {
+                    PlaceAddr::Frame(offset) => {
+                        self.line(&format!("movsxd rax, dword ptr {}", slot_addr(offset)));
+                    }
+                    PlaceAddr::Pointer(slot) => {
+                        self.line(&format!("mov r11, qword ptr {}", slot_addr(slot)));
+                        self.line("movsxd rax, dword ptr [r11]");
+                    }
+                }
+                self.coerce_result(&MirType::i64(), dest_ty)
+            }
+            Rvalue::Aggregate { kind, fields } => {
+                if matches!(kind, AggregateKind::Array) {
+                    if let MirType::Array {
+                        element,
+                        size: None,
+                    } = dest_ty
+                    {
+                        return self.emit_dynamic_array_aggregate(fields, element);
+                    }
+                }
+                Err(X64Error::Unsupported(format!(
+                    "aggregate construction ({}) is not supported in this context by the x86-64 backend yet",
+                    describe_aggregate(kind)
+                )))
+            }
             Rvalue::WrapProtocol { .. } => Err(X64Error::Unsupported(
                 "protocol boxing is not supported by the x86-64 backend yet".to_string(),
             )),
@@ -335,20 +703,42 @@ impl FunctionEmitter<'_> {
             Operand::Const(value) => self.eval_constant(value),
             Operand::Copy(place) => {
                 let ty = self.place_type(place)?;
-                if !layout::is_scalar_value_type(&ty) {
+                if matches!(ty, MirType::Unit | MirType::Never) {
+                    return Ok(ValueSlot { offset: 0, ty });
+                }
+                let (addr, _) = self.resolve_place(place)?;
+                if is_aggregate_value(&ty) {
+                    let Some(layout) = layout::layout_of(self.module, &ty) else {
+                        return Err(X64Error::Unsupported(format!(
+                            "values of type `{ty}` have no finite native layout"
+                        )));
+                    };
+                    let size = usize::try_from(layout.size).unwrap_or(usize::MAX).max(1);
+                    let align = usize::try_from(layout.align.max(1)).unwrap_or(1);
+                    let slot = self.alloc_slot(size, align);
+                    self.copy_place_to_frame(addr, slot, &ty)?;
+                    return Ok(ValueSlot { offset: slot, ty });
+                }
+                if !is_supported_scalar(&ty) {
                     return Err(X64Error::Unsupported(format!(
                         "operands of type `{ty}` are not supported by the x86-64 backend yet"
                     )));
                 }
-                let source = self.place_slot(place)?;
                 let slot = self.alloc_slot(8, 8);
-                self.copy_slot(source, slot, &ty)?;
+                self.load_from_place(addr, &ty)?;
+                self.store_to(&slot_addr(slot), &ty)?;
                 Ok(ValueSlot { offset: slot, ty })
             }
         }
     }
 
     fn eval_constant(&mut self, value: &Constant) -> Result<ValueSlot, X64Error> {
+        if matches!(value, Constant::Unit) {
+            return Ok(ValueSlot {
+                offset: 0,
+                ty: MirType::Unit,
+            });
+        }
         let slot = self.alloc_slot(8, 8);
         let addr = slot_addr(slot);
         let ty = match value {
@@ -723,9 +1113,24 @@ impl FunctionEmitter<'_> {
                     "unary `~` is not supported for `{other}`"
                 ))),
             },
-            UnOp::Deref => Err(X64Error::Unsupported(
-                "explicit dereference is not supported by the x86-64 backend yet".to_string(),
-            )),
+            UnOp::Deref => {
+                let MirType::Ptr { inner, .. } = value.ty.clone() else {
+                    return Err(X64Error::Unsupported(format!(
+                        "cannot dereference MIR type `{}`",
+                        value.ty
+                    )));
+                };
+                if is_aggregate_value(&inner) {
+                    return Err(X64Error::Unsupported(format!(
+                        "dereferencing `{}` to an aggregate must target an aggregate destination",
+                        value.ty
+                    )));
+                }
+                self.load_from(&slot_addr(value.offset), &value.ty)?;
+                self.line("mov r11, rax");
+                self.load_from("[r11]", &inner)?;
+                self.coerce_result(&inner, dest_ty)
+            }
         }
     }
 
@@ -741,29 +1146,15 @@ impl FunctionEmitter<'_> {
                     self.emit_print(args, name == "println")?;
                     return Ok(());
                 }
-                if let Some(id) = self.function_ids.get(name).copied() {
-                    let (param_types, return_ty) = self.callee_signature(name)?;
-                    if args.len() != param_types.len() {
-                        return Err(X64Error::Unsupported(format!(
-                            "call to `{name}` passes {} arguments but the function takes {}",
-                            args.len(),
-                            param_types.len()
-                        )));
-                    }
-                    let mut values = Vec::with_capacity(args.len());
-                    for (arg, param_ty) in args.iter().zip(&param_types) {
-                        let value = self.eval_operand(arg)?;
-                        let value = self.coerce_value(value, param_ty)?;
-                        values.push(value);
-                    }
-                    let symbol = format!("aurora_fn_{id}");
-                    self.emit_call_with_args(&symbol, &values, &return_ty)?;
-                    return self.coerce_result(&return_ty, dest_ty);
+                if self.function_ids.contains_key(name) {
+                    let (symbol, values, return_ty) = self.prepare_function_call(name, args)?;
+                    return self.emit_user_call_result(&symbol, &values, &return_ty, dest_ty, None);
                 }
-                if name == "mem.alloc" || name == "mem.free" {
-                    return Err(X64Error::Unsupported(format!(
-                        "`{name}` is not supported by the x86-64 backend yet"
-                    )));
+                if name == "mem.alloc" {
+                    return self.emit_mem_alloc(args, dest_ty);
+                }
+                if name == "mem.free" {
+                    return self.emit_native_call("av_native_free", args, dest_ty);
                 }
                 let native_name = name.replace('.', "::");
                 let Some(symbol) = aurora_runtime::natives::symbol(&native_name) else {
@@ -774,38 +1165,8 @@ impl FunctionEmitter<'_> {
                 self.emit_native_call(symbol, args, dest_ty)
             }
             Callee::Method { receiver, name } => {
-                let receiver_value = self.eval_operand(receiver)?;
-                let target = match &receiver_value.ty {
-                    MirType::Struct(target) | MirType::Enum(target) => target.clone(),
-                    other => {
-                        return Err(X64Error::Unsupported(format!(
-                            "method call `{name}` on MIR type `{other}` is not supported by the x86-64 backend yet"
-                        )));
-                    }
-                };
-                let function_name = format!("{target}.{name}");
-                let Some(id) = self.function_ids.get(&function_name).copied() else {
-                    return Err(X64Error::Unsupported(format!(
-                        "method `{function_name}` is not defined in the MIR module"
-                    )));
-                };
-                let (param_types, return_ty) = self.callee_signature(&function_name)?;
-                if args.len() + 1 != param_types.len() {
-                    return Err(X64Error::Unsupported(format!(
-                        "method `{function_name}` expects {} arguments but got {}",
-                        param_types.len() - 1,
-                        args.len()
-                    )));
-                }
-                let mut values = Vec::with_capacity(param_types.len());
-                values.push(self.coerce_value(receiver_value, &param_types[0])?);
-                for (arg, param_ty) in args.iter().zip(param_types.iter().skip(1)) {
-                    let value = self.eval_operand(arg)?;
-                    values.push(self.coerce_value(value, param_ty)?);
-                }
-                let symbol = format!("aurora_fn_{id}");
-                self.emit_call_with_args(&symbol, &values, &return_ty)?;
-                self.coerce_result(&return_ty, dest_ty)
+                let (symbol, values, return_ty) = self.prepare_method_call(receiver, name, args)?;
+                self.emit_user_call_result(&symbol, &values, &return_ty, dest_ty, None)
             }
             Callee::Indirect(_) => Err(X64Error::Unsupported(
                 "indirect calls are not supported by the x86-64 backend yet".to_string(),
@@ -814,6 +1175,148 @@ impl FunctionEmitter<'_> {
                 "intrinsic `{name}` is not supported by the x86-64 backend yet"
             ))),
         }
+    }
+
+    fn emit_call_aggregate(
+        &mut self,
+        callee: &Callee,
+        args: &[Operand],
+        dest_ty: &MirType,
+        dest_slot: usize,
+    ) -> Result<(), X64Error> {
+        match callee {
+            Callee::Function(name) if self.function_ids.contains_key(name) => {
+                let (symbol, values, return_ty) = self.prepare_function_call(name, args)?;
+                self.emit_user_call_result(
+                    &symbol,
+                    &values,
+                    &return_ty,
+                    dest_ty,
+                    Some(dest_slot),
+                )
+            }
+            Callee::Method { receiver, name } => {
+                let (symbol, values, return_ty) =
+                    self.prepare_method_call(receiver, name, args)?;
+                self.emit_user_call_result(
+                    &symbol,
+                    &values,
+                    &return_ty,
+                    dest_ty,
+                    Some(dest_slot),
+                )
+            }
+            Callee::Function(name) => Err(X64Error::Unsupported(format!(
+                "call to `{name}` cannot produce aggregate value `{dest_ty}` in the x86-64 backend yet"
+            ))),
+            Callee::Indirect(_) => Err(X64Error::Unsupported(
+                "indirect calls are not supported by the x86-64 backend yet".to_string(),
+            )),
+            Callee::Intrinsic(name) => Err(X64Error::Unsupported(format!(
+                "intrinsic `{name}` is not supported by the x86-64 backend yet"
+            ))),
+        }
+    }
+
+    fn prepare_function_call(
+        &mut self,
+        name: &str,
+        args: &[Operand],
+    ) -> Result<(String, Vec<ValueSlot>, MirType), X64Error> {
+        let id = self.function_ids.get(name).copied().ok_or_else(|| {
+            X64Error::Unsupported(format!("callee `{name}` is not defined in the MIR module"))
+        })?;
+        let (param_types, return_ty) = self.callee_signature(name)?;
+        if args.len() != param_types.len() {
+            return Err(X64Error::Unsupported(format!(
+                "call to `{name}` passes {} arguments but the function takes {}",
+                args.len(),
+                param_types.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, param_ty) in args.iter().zip(&param_types) {
+            let value = self.eval_operand(arg)?;
+            values.push(self.coerce_value(value, param_ty)?);
+        }
+        Ok((format!("aurora_fn_{id}"), values, return_ty))
+    }
+
+    fn prepare_method_call(
+        &mut self,
+        receiver: &Operand,
+        name: &str,
+        args: &[Operand],
+    ) -> Result<(String, Vec<ValueSlot>, MirType), X64Error> {
+        let receiver_value = self.eval_operand(receiver)?;
+        let target = match &receiver_value.ty {
+            MirType::Struct(target) | MirType::Enum(target) => target.clone(),
+            other => {
+                return Err(X64Error::Unsupported(format!(
+                    "method call `{name}` on MIR type `{other}` is not supported by the x86-64 backend yet"
+                )));
+            }
+        };
+        let function_name = format!("{target}.{name}");
+        let Some(id) = self.function_ids.get(&function_name).copied() else {
+            return Err(X64Error::Unsupported(format!(
+                "method `{function_name}` is not defined in the MIR module"
+            )));
+        };
+        let (param_types, return_ty) = self.callee_signature(&function_name)?;
+        if args.len() + 1 != param_types.len() {
+            return Err(X64Error::Unsupported(format!(
+                "method `{function_name}` expects {} arguments but got {}",
+                param_types.len() - 1,
+                args.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(param_types.len());
+        values.push(self.coerce_value(receiver_value, &param_types[0])?);
+        for (arg, param_ty) in args.iter().zip(param_types.iter().skip(1)) {
+            let value = self.eval_operand(arg)?;
+            values.push(self.coerce_value(value, param_ty)?);
+        }
+        Ok((format!("aurora_fn_{id}"), values, return_ty))
+    }
+
+    fn emit_user_call_result(
+        &mut self,
+        symbol: &str,
+        values: &[ValueSlot],
+        return_ty: &MirType,
+        dest_ty: &MirType,
+        aggregate_dest: Option<usize>,
+    ) -> Result<(), X64Error> {
+        if is_aggregate_value(return_ty) {
+            let dest_slot = if let Some(slot) = aggregate_dest {
+                if !matches!(dest_ty, MirType::Unit | MirType::Never) && dest_ty != return_ty {
+                    return Err(X64Error::Unsupported(format!(
+                        "call returns `{return_ty}` but destination has type `{dest_ty}`"
+                    )));
+                }
+                slot
+            } else if matches!(dest_ty, MirType::Unit | MirType::Never) {
+                let layout = layout::layout_of(self.module, return_ty).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "return type `{return_ty}` has no finite native layout"
+                    ))
+                })?;
+                let size = usize::try_from(layout.size).unwrap_or(usize::MAX).max(1);
+                let align = usize::try_from(layout.align.max(1)).unwrap_or(1);
+                self.alloc_slot(size, align)
+            } else {
+                return Err(X64Error::Unsupported(format!(
+                    "call returns aggregate `{return_ty}` but destination has type `{dest_ty}`"
+                )));
+            };
+            return self.emit_call_with_aggregate_result(symbol, values, dest_slot);
+        }
+        self.emit_call_with_args(symbol, values, return_ty)?;
+        if matches!(dest_ty, MirType::Unit | MirType::Never) {
+            return Ok(());
+        }
+        self.coerce_result(return_ty, dest_ty)
     }
 
     fn callee_signature(&self, name: &str) -> Result<(Vec<MirType>, MirType), X64Error> {
@@ -828,32 +1331,57 @@ impl FunctionEmitter<'_> {
         Ok((params, function.return_ty.clone()))
     }
 
+    fn emit_call_with_aggregate_result(
+        &mut self,
+        symbol: &str,
+        args: &[ValueSlot],
+        dest_slot: usize,
+    ) -> Result<(), X64Error> {
+        self.prepare_call_arguments(args)?;
+        self.line(&format!("lea r10, [rbp - {dest_slot}]"));
+        self.line(&format!("call {symbol}"));
+        Ok(())
+    }
+
     fn emit_call_with_args(
         &mut self,
         symbol: &str,
         args: &[ValueSlot],
         return_ty: &MirType,
     ) -> Result<(), X64Error> {
+        self.prepare_call_arguments(args)?;
+        self.line(&format!("call {symbol}"));
+        self.normalize_type(return_ty)
+    }
+
+    fn prepare_call_arguments(&mut self, args: &[ValueSlot]) -> Result<(), X64Error> {
         self.max_stack_args = self.max_stack_args.max(args.len().saturating_sub(4));
 
         for (index, arg) in args.iter().enumerate().skip(4) {
             let offset = abi::outgoing_stack_arg_offset(index);
-            match &arg.ty {
-                MirType::Float { bits: 64 } => {
-                    self.line(&format!("mov rax, qword ptr {}", slot_addr(arg.offset)));
-                }
-                MirType::Float { bits: 32 } => {
-                    self.line(&format!("mov eax, dword ptr {}", slot_addr(arg.offset)));
-                }
-                _ => {
-                    self.load_from(&slot_addr(arg.offset), &arg.ty)?;
+            if is_aggregate_value(&arg.ty) {
+                self.line(&format!("lea rax, [rbp - {}]", arg.offset));
+            } else {
+                match &arg.ty {
+                    MirType::Float { bits: 64 } => {
+                        self.line(&format!("mov rax, qword ptr {}", slot_addr(arg.offset)));
+                    }
+                    MirType::Float { bits: 32 } => {
+                        self.line(&format!("mov eax, dword ptr {}", slot_addr(arg.offset)));
+                    }
+                    _ => {
+                        self.load_from(&slot_addr(arg.offset), &arg.ty)?;
+                    }
                 }
             }
             self.line(&format!("mov qword ptr [rsp + {offset}], rax"));
         }
 
         for (index, arg) in args.iter().enumerate().take(4) {
-            if layout::is_float(&arg.ty) {
+            if is_aggregate_value(&arg.ty) {
+                let reg = abi::INT_ARG_REGS[index];
+                self.line(&format!("lea {reg}, [rbp - {}]", arg.offset));
+            } else if layout::is_float(&arg.ty) {
                 let xmm = abi::FLOAT_ARG_REGS[index];
                 match &arg.ty {
                     MirType::Float { bits: 64 } => {
@@ -874,9 +1402,7 @@ impl FunctionEmitter<'_> {
                 self.line(&format!("mov {reg}, rax"));
             }
         }
-
-        self.line(&format!("call {symbol}"));
-        self.normalize_type(return_ty)
+        Ok(())
     }
 
     fn emit_native_call(
@@ -890,10 +1416,18 @@ impl FunctionEmitter<'_> {
             let value = self.eval_operand(arg)?;
             boxed.push(self.box_slot(&value)?);
         }
+        self.emit_runtime_native_values(symbol, &boxed, dest_ty)
+    }
 
+    fn emit_runtime_native_values(
+        &mut self,
+        symbol: &str,
+        boxed: &[usize],
+        dest_ty: &MirType,
+    ) -> Result<(), X64Error> {
         let out = self.alloc_slot(32, 8);
-        self.line(&format!("lea rcx, [rbp - {out}]"));
         if boxed.is_empty() {
+            self.line(&format!("lea rcx, [rbp - {out}]"));
             self.line("xor edx, edx");
             self.line("xor r8d, r8d");
             self.line(&format!("call {symbol}"));
@@ -915,6 +1449,38 @@ impl FunctionEmitter<'_> {
             return Ok(());
         }
         self.unbox_to_result(out, dest_ty)
+    }
+
+    fn emit_mem_alloc(&mut self, args: &[Operand], dest_ty: &MirType) -> Result<(), X64Error> {
+        let Some(count) = args.first() else {
+            return Err(X64Error::Unsupported(
+                "mem.alloc expects an element count".to_string(),
+            ));
+        };
+        let count_value = self.eval_operand(count)?;
+        let count_value = self.coerce_value(count_value, &MirType::i64())?;
+        let element_size = match dest_ty {
+            MirType::Ptr { inner, .. } => layout::size_of(self.module, inner).ok_or_else(|| {
+                X64Error::Unsupported(format!(
+                    "`mem.alloc` element type `{inner}` has no finite native layout"
+                ))
+            })?,
+            _ => 1,
+        };
+        self.load_from(&slot_addr(count_value.offset), &count_value.ty)?;
+        if element_size != 1 {
+            self.line(&format!("mov rcx, {element_size}"));
+            self.line("imul rax, rcx");
+        }
+        let bytes_slot = self.alloc_slot(8, 8);
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(bytes_slot)));
+        let bytes_value = ValueSlot {
+            offset: bytes_slot,
+            ty: MirType::i64(),
+        };
+        let boxed = self.box_slot(&bytes_value)?;
+        let boxed_values = [boxed];
+        self.emit_runtime_native_values("av_native_alloc", &boxed_values, dest_ty)
     }
 
     fn emit_print(&mut self, args: &[Operand], newline: bool) -> Result<(), X64Error> {
@@ -1038,7 +1604,19 @@ impl FunctionEmitter<'_> {
         if value.ty == *to {
             return Ok(value);
         }
-        if !layout::is_scalar_value_type(to) {
+        if matches!(to, MirType::Unit | MirType::Never) {
+            return Ok(ValueSlot {
+                offset: value.offset,
+                ty: to.clone(),
+            });
+        }
+        if is_aggregate_value(&value.ty) || is_aggregate_value(to) {
+            return Err(X64Error::Unsupported(format!(
+                "cannot convert `{}` to `{to}` in the x86-64 backend",
+                value.ty
+            )));
+        }
+        if !is_supported_scalar(to) {
             return Err(X64Error::Unsupported(format!(
                 "cannot convert `{}` to `{to}` in the x86-64 backend",
                 value.ty
@@ -1324,9 +1902,28 @@ impl FunctionEmitter<'_> {
                     self.line(&format!("jmp {epilogue}"));
                 } else if let Some(value) = value {
                     let return_ty = self.function.return_ty.clone();
-                    let operand = self.eval_operand(value)?;
-                    let operand = self.coerce_value(operand, &return_ty)?;
-                    self.load_from(&slot_addr(operand.offset), &operand.ty)?;
+                    if is_aggregate_value(&return_ty) {
+                        let Some(sret_slot) = self.sret_slot else {
+                            return Err(X64Error::Unsupported(format!(
+                                "function `{}` returns aggregate `{return_ty}` without a hidden return slot",
+                                self.function.name
+                            )));
+                        };
+                        let operand = self.eval_operand(value)?;
+                        let operand = self.coerce_value(operand, &return_ty)?;
+                        let size = layout::size_of(self.module, &return_ty).ok_or_else(|| {
+                            X64Error::Unsupported(format!(
+                                "return type `{return_ty}` has no finite native layout"
+                            ))
+                        })?;
+                        self.line(&format!("lea r10, [rbp - {}]", operand.offset));
+                        self.line(&format!("mov r11, qword ptr {}", slot_addr(sret_slot)));
+                        self.emit_memcpy_regs(size);
+                    } else {
+                        let operand = self.eval_operand(value)?;
+                        let operand = self.coerce_value(operand, &return_ty)?;
+                        self.load_from(&slot_addr(operand.offset), &operand.ty)?;
+                    }
                     let epilogue = self.epilogue_label();
                     self.line(&format!("jmp {epilogue}"));
                 } else {
@@ -1396,13 +1993,16 @@ impl FunctionEmitter<'_> {
         let mut prepared = Vec::with_capacity(edges.len());
         for (place, operand) in edges {
             let dest_ty = self.place_type(&place)?;
+            if matches!(dest_ty, MirType::Unit | MirType::Never) {
+                continue;
+            }
             let value = self.eval_operand(&operand)?;
             let value = self.coerce_value(value, &dest_ty)?;
-            let dest = self.place_slot(&place)?;
-            prepared.push((value.offset, dest, dest_ty));
+            let (dest, _) = self.resolve_place(&place)?;
+            prepared.push((value, dest, dest_ty));
         }
-        for (source, dest, ty) in prepared {
-            self.copy_slot(source, dest, &ty)?;
+        for (value, dest, ty) in prepared {
+            self.store_value_slot_to_place(&value, dest, &ty)?;
         }
         let target_label = self.block_label(target);
         self.line(&format!("jmp {target_label}"));
@@ -1410,23 +2010,611 @@ impl FunctionEmitter<'_> {
     }
 
     fn place_type(&self, place: &Place) -> Result<MirType, X64Error> {
-        if let Some(projection) = place.projections.first() {
-            return Err(X64Error::Unsupported(format!(
-                "place projection `{}` is not supported by the x86-64 backend yet",
-                describe_projection(projection)
-            )));
+        let mut ty = self.function.local_ty(place.local);
+        let mut variant: Option<(String, String)> = None;
+        for projection in &place.projections {
+            ty = match projection {
+                Projection::Downcast(name) => {
+                    let MirType::Enum(enum_name) = &ty else {
+                        return Err(X64Error::Unsupported(format!(
+                            "cannot downcast MIR type `{ty}` to variant `{name}`"
+                        )));
+                    };
+                    let definition = self.module.enum_def(enum_name).ok_or_else(|| {
+                        X64Error::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                    })?;
+                    if definition.variant(name).is_none() {
+                        return Err(X64Error::Unsupported(format!(
+                            "enum `{enum_name}` has no variant `{name}`"
+                        )));
+                    }
+                    variant = Some((enum_name.clone(), name.clone()));
+                    MirType::Enum(enum_name.clone())
+                }
+                Projection::Deref => match &ty {
+                    MirType::Ptr { inner, .. } => (**inner).clone(),
+                    other => {
+                        return Err(X64Error::Unsupported(format!(
+                            "cannot dereference MIR type `{other}`"
+                        )));
+                    }
+                },
+                Projection::Index(operand) => {
+                    if let Some((enum_name, variant_name)) = variant.clone() {
+                        let index = match operand {
+                            Operand::Const(Constant::Int(index)) => usize::try_from(*index)
+                                .map_err(|_| {
+                                    X64Error::Unsupported("negative enum payload index".to_string())
+                                })?,
+                            _ => {
+                                return Err(X64Error::Unsupported(
+                                    "dynamic enum payload indexes are not supported".to_string(),
+                                ));
+                            }
+                        };
+                        let definition = self.module.enum_def(&enum_name).ok_or_else(|| {
+                            X64Error::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                        })?;
+                        let element_ty =
+                            layout::enum_payload_index_type(definition, &variant_name, index)
+                                .ok_or_else(|| {
+                                    X64Error::Unsupported(format!(
+                                        "variant `{enum_name}.{variant_name}` has no field {index}"
+                                    ))
+                                })?;
+                        variant = None;
+                        element_ty
+                    } else {
+                        match &ty {
+                            MirType::Array { element, .. } => (**element).clone(),
+                            MirType::Ptr { inner, .. } => (**inner).clone(),
+                            MirType::Tuple(items) => {
+                                let index = match operand {
+                                    Operand::Const(Constant::Int(index)) => usize::try_from(*index)
+                                        .map_err(|_| {
+                                            X64Error::Unsupported(
+                                                "negative tuple index".to_string(),
+                                            )
+                                        })?,
+                                    _ => {
+                                        return Err(X64Error::Unsupported(
+                                            "dynamic tuple indexes are not supported".to_string(),
+                                        ));
+                                    }
+                                };
+                                items.get(index).cloned().ok_or_else(|| {
+                                    X64Error::Unsupported(format!(
+                                        "tuple has no element at index {index}"
+                                    ))
+                                })?
+                            }
+                            other => {
+                                return Err(X64Error::Unsupported(format!(
+                                    "cannot index MIR type `{other}`"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Projection::Field(name) => {
+                    if let Some((enum_name, variant_name)) = variant.clone() {
+                        let definition = self.module.enum_def(&enum_name).ok_or_else(|| {
+                            X64Error::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                        })?;
+                        let field_ty =
+                            layout::enum_payload_field_type(definition, &variant_name, name)
+                                .ok_or_else(|| {
+                                    X64Error::Unsupported(format!(
+                                        "variant `{enum_name}.{variant_name}` has no field `{name}`"
+                                    ))
+                                })?;
+                        variant = None;
+                        field_ty
+                    } else {
+                        match &ty {
+                            MirType::Struct(struct_name) => {
+                                let definition =
+                                    self.module.struct_def(struct_name).ok_or_else(|| {
+                                        X64Error::Unsupported(format!(
+                                            "unknown struct `{struct_name}` in MIR"
+                                        ))
+                                    })?;
+                                let field = definition
+                                    .fields
+                                    .iter()
+                                    .find(|field| &field.name == name)
+                                    .ok_or_else(|| {
+                                        X64Error::Unsupported(format!(
+                                            "struct `{struct_name}` has no field `{name}`"
+                                        ))
+                                    })?;
+                                field.ty.clone()
+                            }
+                            other => {
+                                return Err(X64Error::Unsupported(format!(
+                                    "cannot project field `.{name}` from MIR type `{other}`"
+                                )));
+                            }
+                        }
+                    }
+                }
+            };
         }
-        Ok(self.function.local_ty(place.local))
+        Ok(ty)
     }
 
-    fn place_slot(&self, place: &Place) -> Result<usize, X64Error> {
-        if let Some(projection) = place.projections.first() {
-            return Err(X64Error::Unsupported(format!(
-                "place projection `{}` is not supported by the x86-64 backend yet",
-                describe_projection(projection)
-            )));
+    fn resolve_place(&mut self, place: &Place) -> Result<(PlaceAddr, MirType), X64Error> {
+        let mut ty = self.function.local_ty(place.local);
+        let base_slot = self.local_slot(place.local)?;
+        if place.projections.is_empty() {
+            return Ok((PlaceAddr::Frame(base_slot), ty));
         }
-        self.local_slot(place.local)
+        let mut addr = PlaceAddr::Frame(base_slot);
+        let mut pointer_slot: Option<usize> = None;
+        let mut variant: Option<(String, String)> = None;
+        for projection in &place.projections {
+            match projection {
+                Projection::Downcast(name) => {
+                    let MirType::Enum(enum_name) = &ty else {
+                        return Err(X64Error::Unsupported(format!(
+                            "cannot downcast MIR type `{ty}` to variant `{name}`"
+                        )));
+                    };
+                    let definition = self.module.enum_def(enum_name).ok_or_else(|| {
+                        X64Error::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                    })?;
+                    if definition.variant(name).is_none() {
+                        return Err(X64Error::Unsupported(format!(
+                            "enum `{enum_name}` has no variant `{name}`"
+                        )));
+                    }
+                    let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                    self.add_to_pointer_slot(slot, 8);
+                    variant = Some((enum_name.clone(), name.clone()));
+                }
+                Projection::Deref => {
+                    let MirType::Ptr { inner, .. } = &ty else {
+                        return Err(X64Error::Unsupported(format!(
+                            "cannot dereference MIR type `{ty}`"
+                        )));
+                    };
+                    let inner = (**inner).clone();
+                    let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                    self.line(&format!("mov rax, qword ptr {}", slot_addr(slot)));
+                    self.line("mov rax, qword ptr [rax]");
+                    self.line(&format!("mov qword ptr {}, rax", slot_addr(slot)));
+                    ty = inner;
+                }
+                Projection::Field(name) => {
+                    if let Some((enum_name, variant_name)) = variant.clone() {
+                        let definition = self.module.enum_def(&enum_name).ok_or_else(|| {
+                            X64Error::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                        })?;
+                        let index =
+                            layout::enum_payload_field_index(definition, &variant_name, name)
+                                .ok_or_else(|| {
+                                    X64Error::Unsupported(format!(
+                                        "variant `{enum_name}.{variant_name}` has no field `{name}`"
+                                    ))
+                                })?;
+                        let field_ty =
+                            layout::enum_payload_field_type(definition, &variant_name, name)
+                                .ok_or_else(|| {
+                                    X64Error::Unsupported(format!(
+                                        "variant `{enum_name}.{variant_name}` has no field `{name}`"
+                                    ))
+                                })?;
+                        if !is_word_representable(&field_ty) {
+                            return Err(X64Error::Unsupported(format!(
+                                "enum payload field of type `{field_ty}` is not supported by the x86-64 backend yet"
+                            )));
+                        }
+                        let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                        if index > 0 {
+                            self.add_to_pointer_slot(slot, (index * 8) as u64);
+                        }
+                        ty = field_ty;
+                        variant = None;
+                    } else {
+                        let struct_name = match &ty {
+                            MirType::Struct(name) => name.clone(),
+                            other => {
+                                return Err(X64Error::Unsupported(format!(
+                                    "cannot project field `.{name}` from MIR type `{other}`"
+                                )));
+                            }
+                        };
+                        let index = layout::struct_field_index(self.module, &struct_name, name)
+                            .ok_or_else(|| {
+                                X64Error::Unsupported(format!(
+                                    "struct `{struct_name}` has no field `{name}`"
+                                ))
+                            })?;
+                        let (offset, field_ty) =
+                            layout::struct_field_offset(self.module, &struct_name, index)
+                                .ok_or_else(|| {
+                                    X64Error::Unsupported(format!(
+                                "struct `{struct_name}` has no finite layout for field `{name}`"
+                            ))
+                                })?;
+                        let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                        if offset > 0 {
+                            self.add_to_pointer_slot(slot, offset);
+                        }
+                        ty = field_ty;
+                    }
+                }
+                Projection::Index(operand) => {
+                    if let Some((enum_name, variant_name)) = variant.clone() {
+                        let index = match operand {
+                            Operand::Const(Constant::Int(index)) => usize::try_from(*index)
+                                .map_err(|_| {
+                                    X64Error::Unsupported("negative enum payload index".to_string())
+                                })?,
+                            _ => {
+                                return Err(X64Error::Unsupported(
+                                    "dynamic enum payload indexes are not supported".to_string(),
+                                ));
+                            }
+                        };
+                        let definition = self.module.enum_def(&enum_name).ok_or_else(|| {
+                            X64Error::Unsupported(format!("unknown enum `{enum_name}` in MIR"))
+                        })?;
+                        let element_ty =
+                            layout::enum_payload_index_type(definition, &variant_name, index)
+                                .ok_or_else(|| {
+                                    X64Error::Unsupported(format!(
+                                        "variant `{enum_name}.{variant_name}` has no field {index}"
+                                    ))
+                                })?;
+                        if !is_word_representable(&element_ty) {
+                            return Err(X64Error::Unsupported(format!(
+                                "enum payload field of type `{element_ty}` is not supported by the x86-64 backend yet"
+                            )));
+                        }
+                        let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                        if index > 0 {
+                            self.add_to_pointer_slot(slot, (index * 8) as u64);
+                        }
+                        ty = element_ty;
+                        variant = None;
+                    } else {
+                        match ty.clone() {
+                            MirType::Array { element, .. } => {
+                                let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                                let element_size =
+                                    layout::size_of(self.module, &element).ok_or_else(|| {
+                                        X64Error::Unsupported(format!(
+                                            "array element type `{element}` has no finite native layout"
+                                        ))
+                                    })?;
+                                self.apply_array_index(slot, operand, element_size)?;
+                                ty = (*element).clone();
+                            }
+                            MirType::Ptr { inner, .. } => {
+                                let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                                let element_size =
+                                    layout::size_of(self.module, &inner).ok_or_else(|| {
+                                        X64Error::Unsupported(format!(
+                                            "pointer element type `{inner}` has no finite native layout"
+                                        ))
+                                    })?;
+                                self.apply_pointer_index(slot, operand, element_size)?;
+                                ty = (*inner).clone();
+                            }
+                            MirType::Tuple(items) => {
+                                let index = match operand {
+                                    Operand::Const(Constant::Int(index)) => usize::try_from(*index)
+                                        .map_err(|_| {
+                                            X64Error::Unsupported(
+                                                "negative tuple index".to_string(),
+                                            )
+                                        })?,
+                                    _ => {
+                                        return Err(X64Error::Unsupported(
+                                            "dynamic tuple indexes are not supported".to_string(),
+                                        ));
+                                    }
+                                };
+                                let (offset, element_ty) =
+                                    layout::tuple_field_offset(self.module, &items, index)
+                                        .ok_or_else(|| {
+                                            X64Error::Unsupported(format!(
+                                                "tuple has no element at index {index}"
+                                            ))
+                                        })?;
+                                let slot = self.ensure_pointer_slot(&mut addr, &mut pointer_slot);
+                                if offset > 0 {
+                                    self.add_to_pointer_slot(slot, offset);
+                                }
+                                ty = element_ty;
+                            }
+                            other => {
+                                return Err(X64Error::Unsupported(format!(
+                                    "cannot index MIR type `{other}`"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let slot = pointer_slot.expect("non-empty projections always materialize a pointer slot");
+        Ok((PlaceAddr::Pointer(slot), ty))
+    }
+
+    fn ensure_pointer_slot(
+        &mut self,
+        addr: &mut PlaceAddr,
+        pointer_slot: &mut Option<usize>,
+    ) -> usize {
+        if let Some(slot) = *pointer_slot {
+            return slot;
+        }
+        let slot = self.alloc_slot(8, 8);
+        match *addr {
+            PlaceAddr::Frame(offset) => {
+                self.line(&format!("lea rax, [rbp - {offset}]"));
+            }
+            PlaceAddr::Pointer(existing) => {
+                self.line(&format!("mov rax, qword ptr [rbp - {existing}]"));
+            }
+        }
+        self.line(&format!("mov qword ptr [rbp - {slot}], rax"));
+        *pointer_slot = Some(slot);
+        slot
+    }
+
+    fn add_to_pointer_slot(&mut self, slot: usize, offset: u64) {
+        if offset == 0 {
+            return;
+        }
+        self.line(&format!("mov rax, qword ptr {}", slot_addr(slot)));
+        self.line(&format!("add rax, {offset}"));
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(slot)));
+    }
+
+    fn apply_array_index(
+        &mut self,
+        slot: usize,
+        operand: &Operand,
+        element_size: u64,
+    ) -> Result<(), X64Error> {
+        let index = self.eval_operand(operand)?;
+        let index = self.coerce_value(index, &MirType::i64())?;
+        self.load_from(&slot_addr(index.offset), &index.ty)?;
+        if element_size != 1 {
+            self.line(&format!("mov rcx, {element_size}"));
+            self.line("imul rax, rcx");
+        }
+        self.line(&format!("mov rcx, qword ptr {}", slot_addr(slot)));
+        self.line("add rax, rcx");
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(slot)));
+        Ok(())
+    }
+
+    fn apply_pointer_index(
+        &mut self,
+        slot: usize,
+        operand: &Operand,
+        element_size: u64,
+    ) -> Result<(), X64Error> {
+        let index = self.eval_operand(operand)?;
+        let index = self.coerce_value(index, &MirType::i64())?;
+        self.load_from(&slot_addr(index.offset), &index.ty)?;
+        if element_size != 1 {
+            self.line(&format!("mov rcx, {element_size}"));
+            self.line("imul rax, rcx");
+        }
+        self.line(&format!("mov rcx, qword ptr {}", slot_addr(slot)));
+        self.line("mov rcx, qword ptr [rcx]");
+        self.line("add rax, rcx");
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(slot)));
+        Ok(())
+    }
+
+    fn materialize_address(&mut self, addr: PlaceAddr, reg: &str) {
+        match addr {
+            PlaceAddr::Frame(offset) => {
+                self.line(&format!("lea {reg}, [rbp - {offset}]"));
+            }
+            PlaceAddr::Pointer(slot) => {
+                self.line(&format!("mov {reg}, qword ptr {}", slot_addr(slot)));
+            }
+        }
+    }
+
+    fn store_value_to_place(
+        &mut self,
+        value: &ValueSlot,
+        ty: &MirType,
+        place: &Place,
+    ) -> Result<(), X64Error> {
+        if matches!(ty, MirType::Unit | MirType::Never) {
+            return Ok(());
+        }
+        let (dest, _) = self.resolve_place(place)?;
+        self.store_value_slot_to_place(value, dest, ty)
+    }
+
+    fn store_value_slot_to_place(
+        &mut self,
+        value: &ValueSlot,
+        dest: PlaceAddr,
+        ty: &MirType,
+    ) -> Result<(), X64Error> {
+        if matches!(ty, MirType::Unit | MirType::Never) {
+            return Ok(());
+        }
+        if is_aggregate_value(ty) {
+            let size = layout::size_of(self.module, ty).ok_or_else(|| {
+                X64Error::Unsupported(format!(
+                    "values of type `{ty}` have no finite native layout"
+                ))
+            })?;
+            if size == 0 {
+                return Ok(());
+            }
+            self.line(&format!("lea r10, [rbp - {}]", value.offset));
+            match dest {
+                PlaceAddr::Frame(offset) => {
+                    self.line(&format!("lea r11, [rbp - {offset}]"));
+                }
+                PlaceAddr::Pointer(slot) => {
+                    self.line(&format!("mov r11, qword ptr {}", slot_addr(slot)));
+                }
+            }
+            self.emit_memcpy_regs(size);
+            return Ok(());
+        }
+        self.load_from(&slot_addr(value.offset), ty)?;
+        self.store_loaded_to_place(dest, ty)
+    }
+
+    fn store_loaded_to_place(&mut self, dest: PlaceAddr, ty: &MirType) -> Result<(), X64Error> {
+        match dest {
+            PlaceAddr::Frame(offset) => self.store_to(&slot_addr(offset), ty),
+            PlaceAddr::Pointer(slot) => {
+                self.line(&format!("mov r11, qword ptr {}", slot_addr(slot)));
+                self.store_to("[r11]", ty)
+            }
+        }
+    }
+
+    fn load_from_place(&mut self, addr: PlaceAddr, ty: &MirType) -> Result<(), X64Error> {
+        match addr {
+            PlaceAddr::Frame(offset) => self.load_from(&slot_addr(offset), ty),
+            PlaceAddr::Pointer(slot) => {
+                self.line(&format!("mov r11, qword ptr {}", slot_addr(slot)));
+                self.load_from("[r11]", ty)
+            }
+        }
+    }
+
+    fn copy_place_to_frame(
+        &mut self,
+        source: PlaceAddr,
+        dest_slot: usize,
+        ty: &MirType,
+    ) -> Result<(), X64Error> {
+        let size = layout::size_of(self.module, ty).ok_or_else(|| {
+            X64Error::Unsupported(format!(
+                "values of type `{ty}` have no finite native layout"
+            ))
+        })?;
+        if size == 0 {
+            return Ok(());
+        }
+        match source {
+            PlaceAddr::Frame(offset) => {
+                self.line(&format!("lea r10, [rbp - {offset}]"));
+            }
+            PlaceAddr::Pointer(slot) => {
+                self.line(&format!("mov r10, qword ptr {}", slot_addr(slot)));
+            }
+        }
+        self.line(&format!("lea r11, [rbp - {dest_slot}]"));
+        self.emit_memcpy_regs(size);
+        Ok(())
+    }
+
+    fn copy_slot_memory_to_frame(&mut self, value: &ValueSlot, dest_slot: usize, size: u64) {
+        if size == 0 {
+            return;
+        }
+        self.line(&format!("lea r10, [rbp - {}]", value.offset));
+        self.line(&format!("lea r11, [rbp - {dest_slot}]"));
+        self.emit_memcpy_regs(size);
+    }
+
+    fn frame_address_at_offset(frame_slot: usize, byte_offset: u64) -> Result<String, X64Error> {
+        let offset = usize::try_from(byte_offset).map_err(|_| {
+            X64Error::Unsupported("aggregate field offset exceeds addressable size".to_string())
+        })?;
+        if offset >= frame_slot {
+            return Err(X64Error::Unsupported(
+                "aggregate field offset exceeds its frame slot".to_string(),
+            ));
+        }
+        Ok(slot_addr(frame_slot - offset))
+    }
+
+    fn store_value_at_frame_offset(
+        &mut self,
+        value: &ValueSlot,
+        frame_slot: usize,
+        byte_offset: u64,
+        ty: &MirType,
+    ) -> Result<(), X64Error> {
+        let dest = Self::frame_address_at_offset(frame_slot, byte_offset)?;
+        if is_aggregate_value(ty) {
+            let size = layout::size_of(self.module, ty).ok_or_else(|| {
+                X64Error::Unsupported(format!(
+                    "values of type `{ty}` have no finite native layout"
+                ))
+            })?;
+            if size > 0 {
+                self.line(&format!("lea r10, [rbp - {}]", value.offset));
+                self.line(&format!("lea r11, {dest}"));
+                self.emit_memcpy_regs(size);
+            }
+        } else {
+            self.load_from(&slot_addr(value.offset), ty)?;
+            self.store_to(&dest, ty)?;
+        }
+        Ok(())
+    }
+
+    fn emit_memcpy_regs(&mut self, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let words = size / 8;
+        let tail = size % 8;
+        if words > 0 {
+            if words <= 16 {
+                for index in 0..words {
+                    let src = if index == 0 {
+                        "[r10]".to_string()
+                    } else {
+                        format!("[r10 + {}]", index * 8)
+                    };
+                    let dst = if index == 0 {
+                        "[r11]".to_string()
+                    } else {
+                        format!("[r11 + {}]", index * 8)
+                    };
+                    self.line(&format!("mov rax, qword ptr {src}"));
+                    self.line(&format!("mov qword ptr {dst}, rax"));
+                }
+            } else {
+                let loop_label = self.fresh_label();
+                self.line(&format!("mov rcx, {words}"));
+                self.label(&loop_label);
+                self.line("mov rax, qword ptr [r10]");
+                self.line("mov qword ptr [r11], rax");
+                self.line("add r10, 8");
+                self.line("add r11, 8");
+                self.line("dec rcx");
+                self.line(&format!("jnz {loop_label}"));
+            }
+        }
+        let base = if words > 16 { 0 } else { words * 8 };
+        for index in 0..tail {
+            let offset = base + index;
+            let src = if offset == 0 {
+                "[r10]".to_string()
+            } else {
+                format!("[r10 + {offset}]")
+            };
+            let dst = if offset == 0 {
+                "[r11]".to_string()
+            } else {
+                format!("[r11 + {offset}]")
+            };
+            self.line(&format!("mov al, byte ptr {src}"));
+            self.line(&format!("mov byte ptr {dst}, al"));
+        }
     }
 
     fn local_slot(&self, local: usize) -> Result<usize, X64Error> {
@@ -1449,11 +2637,13 @@ impl FunctionEmitter<'_> {
     fn load_from(&mut self, addr: &str, ty: &MirType) -> Result<(), X64Error> {
         match ty {
             MirType::Unit | MirType::Never => {}
-            MirType::Bool
-            | MirType::Char
-            | MirType::String
-            | MirType::Ptr { .. }
-            | MirType::Array { size: None, .. } => {
+            MirType::Bool => {
+                self.line(&format!("movzx eax, byte ptr {addr}"));
+            }
+            MirType::Char => {
+                self.line(&format!("mov eax, dword ptr {addr}"));
+            }
+            MirType::String | MirType::Ptr { .. } | MirType::Array { size: None, .. } => {
                 self.line(&format!("mov rax, qword ptr {addr}"));
             }
             MirType::Int { bits, signed } => match (*bits, *signed) {
@@ -1491,11 +2681,13 @@ impl FunctionEmitter<'_> {
     fn store_to(&mut self, addr: &str, ty: &MirType) -> Result<(), X64Error> {
         match ty {
             MirType::Unit | MirType::Never => {}
-            MirType::Bool
-            | MirType::Char
-            | MirType::String
-            | MirType::Ptr { .. }
-            | MirType::Array { size: None, .. } => {
+            MirType::Bool => {
+                self.line(&format!("mov byte ptr {addr}, al"));
+            }
+            MirType::Char => {
+                self.line(&format!("mov dword ptr {addr}, eax"));
+            }
+            MirType::String | MirType::Ptr { .. } | MirType::Array { size: None, .. } => {
                 self.line(&format!("mov qword ptr {addr}, rax"));
             }
             MirType::Int { bits, .. } => match bits {
@@ -1560,18 +2752,14 @@ impl FunctionEmitter<'_> {
         Ok(())
     }
 
-    fn copy_slot(&mut self, source: usize, dest: usize, ty: &MirType) -> Result<(), X64Error> {
-        self.load_from(&slot_addr(source), ty)?;
-        self.store_to(&slot_addr(dest), ty)
-    }
-
     fn mov_imm64(&mut self, value: u64) {
         self.line(&format!("movabs rax, 0x{value:016x}"));
     }
 
     fn alloc_slot(&mut self, size: usize, align: usize) -> usize {
-        self.next_offset = abi::align_up(self.next_offset, align);
-        self.next_offset += size;
+        let align = align.max(1);
+        let size = size.max(1);
+        self.next_offset = abi::align_up(self.next_offset.saturating_add(size), align);
         self.next_offset
     }
 
@@ -1629,15 +2817,6 @@ fn switch_case_value(case: i64, ty: &MirType) -> Result<u64, X64Error> {
     }
 }
 
-fn describe_projection(projection: &Projection) -> &'static str {
-    match projection {
-        Projection::Field(_) => "field",
-        Projection::Index(_) => "index",
-        Projection::Deref => "deref",
-        Projection::Downcast(_) => "downcast",
-    }
-}
-
 fn describe_aggregate(kind: &AggregateKind) -> &'static str {
     match kind {
         AggregateKind::Struct(_) => "struct",
@@ -1645,6 +2824,26 @@ fn describe_aggregate(kind: &AggregateKind) -> &'static str {
         AggregateKind::Tuple => "tuple",
         AggregateKind::Array => "array",
         AggregateKind::Range => "range",
+    }
+}
+
+fn describe_rvalue(value: &Rvalue) -> &'static str {
+    match value {
+        Rvalue::Use(_) => "a value",
+        Rvalue::Binary { .. } => "a binary expression",
+        Rvalue::Unary { .. } => "a unary expression",
+        Rvalue::Call { .. } => "a call",
+        Rvalue::Cast { .. } => "a cast",
+        Rvalue::AddressOf { .. } => "an address-of expression",
+        Rvalue::Aggregate { .. } => "an aggregate",
+        Rvalue::Discriminant(_) => "a discriminant read",
+        Rvalue::SizeOf(_) => "`sizeof`",
+        Rvalue::AlignOf(_) => "`alignof`",
+        Rvalue::Phi(_) => "a phi edge",
+        Rvalue::WrapProtocol { .. } => "protocol boxing",
+        Rvalue::ProtocolTag(_) => "a protocol tag",
+        Rvalue::UnwrapProtocol { .. } => "protocol unwrapping",
+        Rvalue::Closure { .. } => "a closure",
     }
 }
 

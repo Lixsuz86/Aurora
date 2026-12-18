@@ -452,3 +452,440 @@ def main() {
         "{assembly}"
     );
 }
+
+const AGGREGATE_STRUCT_SOURCE: &str = r#"
+struct Point {
+    x: i64
+    y: i64
+}
+
+struct MutableFields {
+    flag: bool
+    ch: char
+    small: i16
+    wide: i64
+    frac: f32
+    fwide: f64
+}
+
+struct Pair {
+    a: i64
+    b: i64
+}
+
+struct Outer {
+    p: Pair
+    tag: bool
+    vals: [i64; 2]
+}
+
+extend Pair {
+    def total(self) -> i64 {
+        self.a + self.b
+    }
+
+    def shifted(self, delta: i64) -> Pair {
+        Pair(a: self.a + delta, b: self.b + delta)
+    }
+}
+
+def make_pair(a: i64, b: i64) -> Pair {
+    Pair(a: a, b: b)
+}
+
+def big_mix(a: i64, p: Pair, b: i64, q: Pair, r: Pair, out: Outer) -> i64 {
+    a + p.a + p.b + b + q.a + q.b + r.total() + out.p.total() + out.vals[0] + out.vals[1]
+}
+
+def main() {
+    println("sizes:", sizeof(Point), alignof(Point), sizeof(MutableFields), alignof(MutableFields), sizeof([Point; 3]), sizeof((i8, i64)))
+    println("scalar:", sizeof(bool), sizeof(char), sizeof(i16), sizeof(f32), sizeof(i64), sizeof(f64), sizeof(string))
+
+    var fields = MutableFields(flag: false, ch: 'a', small: 10, wide: 100, frac: 1.5, fwide: 2.5)
+    fields.flag = true
+    fields.ch = 'Z'
+    fields.small = -20
+    fields.wide += 25
+    fields.frac = 3.25
+    fields.fwide = -4.75
+    println(fields.flag, fields.ch as i64, fields.small as i64, fields.wide, fields.frac as f64, fields.fwide)
+
+    var points = [Point(x: 1, y: 2), Point(x: 3, y: 4), Point(x: 5, y: 6)]
+    points[1].x = 30
+    points[2].y += 4
+    println(points[0].x, points[0].y, points[1].x, points[1].y, points[2].x, points[2].y)
+
+    let base = make_pair(3, 4)
+    println(base.a, base.b, base.total())
+    let moved = base.shifted(10)
+    println(moved.a, moved.b)
+
+    let inner = Outer(p: base, tag: true, vals: [7, 8])
+    println(inner.p.a, inner.p.b, inner.tag, inner.vals[0], inner.vals[1])
+    println(big_mix(1, base, 2, moved, Pair(a: 5, b: 6), inner))
+}
+"#;
+
+#[test]
+fn x64_runs_struct_fields_methods_and_layouts() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(AGGREGATE_STRUCT_SOURCE);
+    assert_eq!(
+        run_x64(&module, "aggregate-structs"),
+        "sizes: 16 8 40 8 48 16\n\
+scalar: 1 4 2 4 8 8 8\n\
+true 90 -20 125 3.25 -4.75\n\
+1 2 30 4 5 10\n\
+3 4 7\n\
+13 14\n\
+3 4 true 7 8\n\
+70\n"
+    );
+}
+
+#[test]
+fn x64_runs_enum_variants_discriminants_and_guards() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r#"
+enum Shape {
+    Empty
+    Circle(f64)
+    Rect(width: i64, height: i64)
+}
+
+enum Message {
+    Quit
+    Move { x: i64, y: i64 }
+    Change(i64, i64, i64)
+}
+
+enum Payload {
+    None
+    Text(string)
+    Flag(value: bool)
+    Letter(value: char)
+    Ratio(value: f32)
+    Two(first: i64, second: string)
+}
+
+def area(shape: Shape) -> f64 {
+    match shape {
+        Shape.Empty => 0.0
+        Shape.Circle(radius) => 3.0 * radius * radius
+        Shape.Rect(width, height) => (width * height) as f64
+    }
+}
+
+def magnitude(message: Message) -> i64 {
+    match message {
+        Message.Move { x, y } if x > y => 1,
+        Message.Move { x, y } => 2,
+        Message.Change(a, b, c) => a + b + c,
+        _ => 0
+    }
+}
+
+def make_payload(kind: i64) -> Payload {
+    if kind == 0 {
+        return Payload.None
+    }
+    if kind == 1 {
+        return Payload.Text("ready")
+    }
+    if kind == 2 {
+        return Payload.Flag(value: true)
+    }
+    if kind == 3 {
+        return Payload.Letter(value: 'Z')
+    }
+    if kind == 4 {
+        return Payload.Ratio(value: 1.5)
+    }
+    Payload.Two(first: 9, second: "nine")
+}
+
+def describe(payload: Payload) -> string {
+    match payload {
+        Payload.None => "none"
+        Payload.Text(text) => text
+        Payload.Flag { value: _ } => "flag"
+        Payload.Letter { value: _ } => "letter"
+        Payload.Ratio { value: _ } => "ratio"
+        Payload.Two { first, second } => second
+    }
+}
+
+def unpack_flag(payload: Payload) -> bool {
+    match payload {
+        Payload.None => false
+        Payload.Flag { value } => value
+        _ => false
+    }
+}
+
+def unpack_letter(payload: Payload) -> char {
+    match payload {
+        Payload.None => '?'
+        Payload.Letter { value } => value
+        _ => '?'
+    }
+}
+
+def unpack_ratio(payload: Payload) -> f32 {
+    match payload {
+        Payload.None => 0.0 as f32
+        Payload.Ratio { value } => value
+        _ => 0.0 as f32
+    }
+}
+
+def main() {
+    println("area:", area(Shape.Empty), area(Shape.Circle(2.0)), area(Shape.Rect(3, 4)))
+    println("magnitude:", magnitude(Message.Move(x: 5, y: 1)), magnitude(Message.Move(x: 1, y: 5)))
+    println(magnitude(Message.Change(1, 2, 3)), magnitude(Message.Quit))
+
+    println(describe(Payload.None))
+    println(describe(Payload.Text("hello")))
+    println(describe(Payload.Flag(value: true)))
+    println(describe(Payload.Letter(value: 'Z')))
+    println(describe(Payload.Ratio(value: 1.5)))
+    println(describe(Payload.Two(first: 9, second: "nine")))
+    println(describe(make_payload(1)))
+
+    println("unpack:", unpack_flag(Payload.Flag(value: true)), unpack_flag(Payload.None))
+    println("letter:", unpack_letter(Payload.Letter(value: 'K')) as i64)
+    println("ratio:", unpack_ratio(Payload.Ratio(value: 2.25)) as f64)
+
+    let shapes = [Payload.Text("a"), Payload.Two(first: 1, second: "b")]
+    var count = 0
+    for Payload.Text(text) in shapes {
+        count += 1
+    }
+    println("enum-array:", count)
+}
+"#,
+    );
+
+    assert_eq!(
+        run_x64(&module, "aggregate-enums"),
+        "area: 0.0 12.0 12.0\n\
+magnitude: 1 2\n\
+6 0\n\
+none\n\
+hello\n\
+flag\n\
+letter\n\
+ratio\n\
+nine\n\
+ready\n\
+unpack: true false\n\
+letter: 75\n\
+ratio: 2.25\n\
+enum-array: 1\n"
+    );
+}
+
+#[test]
+fn x64_runs_tuples_fixed_and_dynamic_arrays() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r#"
+def make_tuple(a: i64, b: string) -> (i64, string) {
+    (a, b)
+}
+
+def tuple_label(t: (i64, string)) -> string {
+    var out = ""
+    for (n, s) in [t] {
+        out = s + n as string
+    }
+    out
+}
+
+def main() {
+    let tup = make_tuple(10, "hi")
+    let tup2 = make_tuple(20, "yo")
+    println("tuple:", tuple_label(tup), tuple_label(tup2))
+
+    let pairs = [(1, 10), (2, 20), (3, 30)]
+    var total = 0
+    for (x, y) in pairs {
+        total += x + y
+    }
+    println("pairs:", total)
+
+    let big = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    let big_copy = big
+    println("big:", big_copy[0], big_copy[10], big_copy[19])
+
+    var flags = [true, false, true]
+    flags[1] = true
+    flags[2] = false
+    var letters = ['a', 'b', 'c']
+    letters[1] = 'X'
+    println("small:", flags[0], flags[1], flags[2], letters[0] as i64, letters[1] as i64, letters[2] as i64)
+
+    var dyn: [i64] = [1, 2, 3]
+    push(dyn, 4)
+    dyn[2] = 30
+    var sum = 0
+    for v in dyn {
+        sum += v
+    }
+    println("dyn:", len(dyn), dyn[0], dyn[1], dyn[2], dyn[3], sum)
+}
+"#,
+    );
+
+    assert_eq!(
+        run_x64(&module, "aggregate-arrays"),
+        "tuple: hi10 yo20\n\
+pairs: 66\n\
+big: 1 11 20\n\
+small: true true false 97 88 99\n\
+dyn: 4 1 2 30 4 37\n"
+    );
+}
+
+#[test]
+fn x64_runs_raw_memory_pointers_and_references() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r"
+struct Pair {
+    a: i64
+    b: i64
+}
+
+def main() {
+    raw {
+        let cells = mem.alloc::<i64>(3)
+        cells[0] = 11
+        cells[1] = 22
+        cells[2] = cells[0] + cells[1]
+        println(cells[0], cells[1], cells[2])
+        mem.free(cells)
+
+        let raw_bytes: MutPtr<i64> = alloc(16)
+        ptr.write_i64(raw_bytes, 123)
+        raw_bytes[1] = 456
+        println(ptr.read_i64(raw_bytes), raw_bytes[1])
+        free(raw_bytes)
+        let raw_b: MutPtr<i64> = alloc(8)
+        ptr.write_i64(raw_b, 321)
+        println(ptr.read_i64(raw_b))
+        free(raw_b)
+
+        let pairs = mem.alloc::<Pair>(2)
+        pairs[0] = Pair(a: 11, b: 12)
+        pairs[1].a = 21
+        pairs[1].b = 22
+        println(pairs[0].a + pairs[0].b, pairs[1].a + pairs[1].b)
+        mem.free(pairs)
+
+        let flags = mem.alloc::<bool>(2)
+        flags[0] = true
+        flags[1] = false
+        println(flags[0], flags[1])
+        mem.free(flags)
+    }
+
+    var target = 5
+    raw {
+        let r = ref mut target
+        r[0] = r[0] * 3
+    }
+    let ro = ref target
+    raw {
+        println(ro[0])
+    }
+    println(target)
+}
+",
+    );
+
+    assert_eq!(
+        run_x64(&module, "aggregate-memory"),
+        "11 22 33\n\
+123 456\n\
+321\n\
+23 43\n\
+true false\n\
+15\n\
+15\n"
+    );
+}
+
+#[test]
+fn x64_emits_aggregate_and_memory_lowering() {
+    let module = lower(
+        r"
+struct Pair {
+    a: i64
+    b: i64
+}
+
+enum Choice {
+    None
+    Some(value: i64)
+}
+
+def make(a: i64) -> Pair {
+    Pair(a: a, b: a + 1)
+}
+
+def pick(c: Choice) -> i64 {
+    match c {
+        Choice.None => 0
+        Choice.Some { value } => value
+    }
+}
+
+def main() {
+    let p = make(3)
+    println(p.a, p.b, pick(Choice.Some(value: 9)))
+
+    var dyn: [i64] = [1, 2, 3]
+    push(dyn, 4)
+    println(len(dyn), dyn[3])
+
+    raw {
+        let cells = mem.alloc::<Pair>(2)
+        cells[0] = p
+        println(cells[0].a)
+        mem.free(cells)
+    }
+}
+",
+    );
+    let assembly = compile_assembly_text(&module).unwrap();
+
+    // Enum payloads are tagged with an i32 discriminant read with sign extension.
+    assert!(assembly.contains("movsxd rax, dword ptr"), "{assembly}");
+    // Aggregate copies use register-based memcpy helpers.
+    assert!(assembly.contains("lea r10, [rbp"), "{assembly}");
+    assert!(assembly.contains("lea r11, [rbp"), "{assembly}");
+    // Dynamic arrays and raw memory cross the shared C runtime boundary.
+    assert!(assembly.contains("call av_array_boxed_new"), "{assembly}");
+    assert!(assembly.contains("call av_copy"), "{assembly}");
+    assert!(assembly.contains("call av_native_alloc"), "{assembly}");
+    assert!(assembly.contains("call av_native_free"), "{assembly}");
+    assert!(!assembly.contains("bytecode"), "{assembly}");
+}
