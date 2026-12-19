@@ -203,7 +203,12 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   aggregate parametre/dönüş (Win64 sret) ABI'sı, `[T]` dinamik array'leri
   (`push`/`len`/indeks), `mem.alloc::<T>`/`mem.free`, `alloc`/`free`,
   `ptr.*` ham bellek erişimi, `AddressOf`/`ref`/`ref mut` ve `Deref`.
-- [ ] P2.4: Closure, protokol dispatch ve intrinsics.
+- [x] P2.4: Closure ve fonksiyon değerleri (`{ fn_ptr, env_ptr }`, heap
+  ortam, gizli `env` argümanlı dolaylı çağrılar ve aggregate sret dönüşleri),
+  protokol dispatch'i (`WrapProtocol`/`ProtocolTag`/`UnwrapProtocol`, heap
+  kutulama, etiket switch'i, protokol değerlerinin parametre/dönüş olarak
+  taşınması) ve `Callee::Intrinsic` (`mem.copy`/`mem.fill` → `memcpy`/
+  `memset`); ilgili x64 entegrasyon ve MIR lowering testleri.
 - [ ] P2.5: Linear-scan register allocation ve peephole iyileştirmeleri.
 - [ ] P2.6: Object üretimi, toolchain bağımsızlığı, LLVM paritesi ve
   varsayılan backend.

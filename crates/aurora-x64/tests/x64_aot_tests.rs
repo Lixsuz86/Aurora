@@ -889,3 +889,304 @@ def main() {
     assert!(assembly.contains("call av_native_free"), "{assembly}");
     assert!(!assembly.contains("bytecode"), "{assembly}");
 }
+
+const PROTOCOL_SOURCE: &str = r#"
+protocol Describable {
+    def describe(self) -> string
+    def shout(self) -> string {
+        self.describe() + "!"
+    }
+}
+
+struct User {
+    name: string
+}
+
+extend User: Describable {
+    def describe(self) -> string {
+        "User " + self.name
+    }
+}
+
+struct Robot {
+    id: i64
+}
+
+extend Robot: Describable {
+    def describe(self) -> string {
+        "Robot #" + (self.id as string)
+    }
+}
+
+def introduce(thing: Describable) -> string {
+    thing.shout()
+}
+
+def main() {
+    println(introduce(User(name: "Ada")))
+    println(introduce(Robot(id: 7)))
+}
+"#;
+
+#[test]
+fn x64_runs_protocol_dispatch() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(PROTOCOL_SOURCE);
+    assert_eq!(
+        run_x64(&module, "protocol-dispatch"),
+        "User Ada!\nRobot #7!\n"
+    );
+}
+
+#[test]
+fn x64_runs_protocol_values_across_functions() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r#"
+protocol Named {
+    def name(self) -> string
+}
+
+struct User {
+    name: string
+}
+
+extend User: Named {
+    def name(self) -> string {
+        "User " + self.name
+    }
+}
+
+struct Robot {
+    id: i64
+}
+
+extend Robot: Named {
+    def name(self) -> string {
+        "Robot #" + (self.id as string)
+    }
+}
+
+def make_user() -> Named {
+    User(name: "Ada")
+}
+
+def make_robot() -> Named {
+    Robot(id: 7)
+}
+
+def hello(who: Named) -> string {
+    "Hello " + who.name()
+}
+
+def main() {
+    let a = make_user()
+    let b = make_robot()
+    println(hello(a))
+    println(hello(b))
+    println(a.name())
+}
+"#,
+    );
+
+    assert_eq!(
+        run_x64(&module, "protocol-values"),
+        "Hello User Ada\nHello Robot #7\nUser Ada\n"
+    );
+}
+
+#[test]
+fn x64_runs_lambdas_closures_and_function_values() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r"
+def inc(n: i64) -> i64 {
+    n + 1
+}
+
+def main() {
+    let add = |a: i64, b: i64| -> i64 { a + b }
+    println(add(2, 3))
+    let base = 10
+    let bump = |x: i64| x + base
+    println(bump(5))
+    var acc = 0
+    let add_to = |x: i64| { acc = acc + x; acc }
+    println(add_to(4))
+    println(add_to(6))
+    let scaled: def(i64) -> i64 = |x| x * 2
+    println(scaled(21))
+    let f = inc
+    println(f(41))
+    let compose = |x: i64| { let g = |y: i64| x + y; g(1) }
+    println(compose(10))
+    let outer = 100
+    let nested = |x: i64| { let inner = |y: i64| outer + x + y; inner(2) }
+    println(nested(3))
+}
+",
+    );
+
+    assert_eq!(
+        run_x64(&module, "closures"),
+        "5\n15\n4\n10\n42\n42\n11\n105\n"
+    );
+}
+
+#[test]
+fn x64_runs_closure_arguments_and_returns() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r"
+struct Pair {
+    a: i64
+    b: i64
+}
+
+def apply(f: def(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+def make_adder(base: i64) -> def(i64) -> i64 {
+    |x: i64| -> i64 { x + base }
+}
+
+def make_pair_sum() -> def(i64) -> i64 {
+    let p = Pair(a: 10, b: 20)
+    |x: i64| -> i64 { p.a + p.b + x }
+}
+
+def spring(x: i64) -> Pair {
+    Pair(a: x, b: x + 1)
+}
+
+def main() {
+    let f = make_adder(5)
+    println(f(37))
+    println(apply(f, 10))
+    println(apply(|x: i64| -> i64 { x * 2 }, 21))
+    let g = make_pair_sum()
+    println(g(12))
+    let m = |x: i64| -> Pair { Pair(a: x, b: x * 2) }
+    let p = m(5)
+    println(p.a, p.b)
+    let h: def(i64) -> Pair = spring
+    let r = h(7)
+    println(r.a, r.b)
+}
+",
+    );
+
+    assert_eq!(
+        run_x64(&module, "closure-higher-order"),
+        "42\n15\n42\n42\n5 10\n7 8\n"
+    );
+}
+
+#[test]
+fn x64_runs_memory_intrinsics() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r"
+def main() {
+    raw {
+        let src = mem.alloc::<i64>(2)
+        src[0] = 7
+        src[1] = 35
+        let dst = mem.alloc::<i64>(2)
+        mem.fill(dst, 0, 16)
+        println(dst[0], dst[1])
+        mem.copy(dst, src, 16)
+        println(dst[0], dst[1])
+        mem.free(src)
+        mem.free(dst)
+    }
+}
+",
+    );
+
+    assert_eq!(run_x64(&module, "memory-intrinsics"), "0 0\n7 35\n");
+}
+
+#[test]
+fn x64_emits_closure_protocol_and_intrinsic_lowering() {
+    let module = lower(
+        r#"
+protocol Named {
+    def name(self) -> string
+}
+
+struct User {
+    name: string
+}
+
+extend User: Named {
+    def name(self) -> string {
+        self.name
+    }
+}
+
+def greet(who: Named) -> string {
+    who.name()
+}
+
+def apply(f: def(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+def main() {
+    let base = 10
+    let add = |x: i64| -> i64 { x + base }
+    println(apply(add, 5))
+    println(greet(User(name: "Ada")))
+    raw {
+        let a = mem.alloc::<i64>(2)
+        let b = mem.alloc::<i64>(2)
+        mem.fill(a, 0, 16)
+        mem.copy(b, a, 16)
+        mem.free(a)
+        mem.free(b)
+    }
+}
+"#,
+    );
+    let assembly = compile_assembly_text(&module).unwrap();
+
+    // Closures store a function pointer plus a heap-allocated environment and
+    // indirect calls dispatch through the loaded function address.
+    assert!(
+        assembly.contains("lea rax, [rip + aurora_fn_"),
+        "{assembly}"
+    );
+    assert!(assembly.contains("call r11"), "{assembly}");
+    assert!(assembly.contains("call malloc"), "{assembly}");
+    // Protocol tag dispatch compares against implementor tags and boxes values.
+    assert!(assembly.contains("cmp rax, rcx"), "{assembly}");
+    // Memory intrinsics lower to native libc primitives.
+    assert!(assembly.contains("call memcpy"), "{assembly}");
+    assert!(assembly.contains("call memset"), "{assembly}");
+    // Allocation still crosses the shared av_* runtime boundary.
+    assert!(assembly.contains("call av_native_alloc"), "{assembly}");
+    assert!(assembly.contains("call av_native_free"), "{assembly}");
+    assert!(!assembly.contains("bytecode"), "{assembly}");
+}
