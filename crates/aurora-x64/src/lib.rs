@@ -8,6 +8,7 @@
 mod abi;
 mod assembler;
 mod layout;
+mod optimize;
 
 use aurora_mir::Module;
 use std::path::{Path, PathBuf};

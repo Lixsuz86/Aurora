@@ -327,18 +327,46 @@ P2.4 dilimi closure, protokol dispatch ve intrinsics desteğini ekler:
   intrinsics için `memcpy`/`memset` çağrılarını doğrular. MIR lowering testi
   `mem.copy`/`mem.fill`'in `Callee::Intrinsic` olarak düştüğünü denetler.
 
+P2.5 dilimi backend-local optimizasyon pass'lerini ekler:
+
+- **Linear-scan register allocation** (`optimize.rs`): emitter'ın `alloc_slot`
+  çağrılarıyla kaydettiği 8-byte skaler frame slot'ları, ilk/son
+  referanslarından türetilen satır aralıklarıyla temsil edilir. Adresi `lea`
+  ile alınan, interior offset erişimi olan veya desteklenmeyen biçimde
+  kullanılan slot'lar stack'te kalır. Backward branch span'ına düşen slot
+  aralıkları tüm span boyunca canlı tutulur; lineer tarama uygun slot'ları
+  ABI callee-saved GPR havuzuna (`rbx`, `rsi`, `rdi`, `r12`–`r15`) atar,
+  baskı altında referans sayısı az olan aralıklar spill edilir. Slot
+  yazma/okuma register hareketlerine çevrilir (`mov`/`movzx`/`movsx`/
+  `movsxd` alt-genişlikleri, `movsd`/`movss` → `movq`/`movd`). Kullanılan
+  callee-saved register'lar prologue'da frame slot'larına kaydedilir,
+  epilogue'da geri yüklenir; frame boyutu save alanı, shadow space ve stack
+  argümanlarıyla 16-byte hizalıdır.
+- **Peephole geçişleri**: straight-line bölgelerde slot store→load forwarding
+  (aynı genişlik, çakışan kısmi yazmalarda cache invalidation, call/label/
+  alias store'larında temizleme), ardışık gereksiz kopya/swap silme,
+  fallthrough `jmp` silme (Phi kenar trampoline'ları korunur) ve hiç okunmayan/
+  adresi alınmayan frame slot'larına yapılan ölü store elemesi uygulanır.
+- **Pass sırası**: peephole → ölü store elemesi → peephole → register
+  allocation/rewrite → peephole → ölü store elemesi → peephole.
+- **Testler**: `optimize.rs` unit testleri forwarding, alias/overlap
+  invalidation, spill, loop aralığı, rewrite ve ölü store davranışlarını;
+  x64 entegrasyon testleri callee-saved save/restore, parametre slot'larının
+  register'a dönüşmesi, peephole temizliği ve register promotion altında
+  döngü/çağrı/float/küçük genişlik çalışma zamanı doğruluğunu denetler.
+
 Halen kapsam dışı MIR yapıları (aggregate enum payload'ları, `Constant::Nil`,
-bilinmeyen intrinsics, register allocation) açık `Unsupported` hatalarıyla
-raporlanır ve sonraki P2 dilimlerinde ele alınır. Tamsayı `**` iki backend'de
-de henüz desteklenmez; VM'in bilinen skalar sapmaları (ör. `char`
-yazdırma/cast, `u8` trunc, float `%`) x64/LLVM hattında görülmez.
+bilinmeyen intrinsics) açık `Unsupported` hatalarıyla raporlanır ve sonraki P2
+dilimlerinde ele alınır. Tamsayı `**` iki backend'de de henüz desteklenmez;
+VM'in bilinen skalar sapmaları (ör. `char` yazdırma/cast, `u8` trunc, float
+`%`) x64/LLVM hattında görülmez.
 
 ## Sonraki adım
 
-P1 ve P2.1–P2.4 tamamlandı. Sonraki adımlar:
+P1 ve P2.1–P2.5 tamamlandı. Sonraki adımlar:
 
-1. P2.5–P2.6: linear-scan register allocation ve peephole iyileştirmeleri,
-   object üretimi, toolchain bağımsızlığı ve LLVM paritesi.
+1. P2.6: object üretimi, toolchain bağımsızlığı, LLVM paritesi ve varsayılan
+   backend.
 2. `--backend mir` / `--backend x64` yollarını varsayılan yapmadan önce kapsam
    paritesi ve bilinen front-end/VM farklarının kapatılması.
 

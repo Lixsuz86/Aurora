@@ -209,7 +209,12 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   kutulama, etiket switch'i, protokol değerlerinin parametre/dönüş olarak
   taşınması) ve `Callee::Intrinsic` (`mem.copy`/`mem.fill` → `memcpy`/
   `memset`); ilgili x64 entegrasyon ve MIR lowering testleri.
-- [ ] P2.5: Linear-scan register allocation ve peephole iyileştirmeleri.
+- [x] P2.5: Linear-scan register allocation ve peephole iyileştirmeleri:
+  frame-slot aralıkları lineer taramayla callee-saved GPR'lara (`rbx`, `rsi`,
+  `rdi`, `r12`–`r15`) atanır; backedge aralıkları genişletilir, uygun olmayan
+  slot'lar stack'te kalır, prologue/epilogue save-restore üretir. Peephole
+  geçişleri slot store→load forwarding, gereksiz kopya/fallthrough `jmp` ve
+  ölü frame store elemesi yapar; x64 unit/entegrasyon testleri eklendi.
 - [ ] P2.6: Object üretimi, toolchain bağımsızlığı, LLVM paritesi ve
   varsayılan backend.
 

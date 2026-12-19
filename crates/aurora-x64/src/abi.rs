@@ -13,6 +13,12 @@ pub const FLOAT_ARG_REGS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
 /// Windows x64 requires 32 bytes of shadow space before every call.
 pub const SHADOW_SPACE: usize = 32;
 
+/// General-purpose registers that a Windows x64 callee must preserve.
+///
+/// `rbp` and `rsp` are omitted because the frame and stack pointers are managed
+/// by the prologue/epilogue, not by the register allocator.
+pub const CALLEE_SAVED_REGS: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
+
 /// Rounds `value` up to the next multiple of `align`.
 ///
 /// `align` must be non-zero.
