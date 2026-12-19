@@ -484,6 +484,30 @@ def main() {
 }
 
 #[test]
+fn lowers_memory_intrinsics_as_intrinsic_calls() {
+    let module = lower_ok(
+        r"
+def main() {
+    raw {
+        let a = mem.alloc::<i64>(2)
+        let b = mem.alloc::<i64>(2)
+        mem.copy(a, b, 16)
+        mem.fill(a, 0, 16)
+        mem.free(a)
+        mem.free(b)
+    }
+}
+",
+    );
+
+    let text = print_module(&module);
+    assert!(text.contains("call intrinsic mem.copy("), "{text}");
+    assert!(text.contains("call intrinsic mem.fill("), "{text}");
+    assert!(text.contains("call mem.alloc("), "{text}");
+    assert!(text.contains("call mem.free("), "{text}");
+}
+
+#[test]
 fn lowers_dynamic_array_indexing() {
     let module = lower_ok(
         r"

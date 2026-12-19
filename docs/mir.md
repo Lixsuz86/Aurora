@@ -299,19 +299,46 @@ ekler:
   `ref`/`ref mut` erişimlerini çalıştırır ve üretilen assembly'de aggregate/
   bellek lowering'ını doğrular.
 
-Kapsam dışı MIR yapıları (closure'lar, protokol dispatch'i,
-intrinsics/`Callee::Intrinsic`, aggregate enum payload'ları, `Constant::Nil`
-ve register allocation) açık `Unsupported` hatalarıyla raporlanır ve sonraki
-P2 dilimlerinde ele alınır. Tamsayı `**` iki backend'de de henüz desteklenmez;
-VM'in bilinen skalar sapmaları (ör. `char` yazdırma/cast, `u8` trunc, float
-`%`) x64/LLVM hattında görülmez.
+P2.4 dilimi closure, protokol dispatch ve intrinsics desteğini ekler:
+
+- **Closure'lar ve fonksiyon değerleri**: `Rvalue::Closure` hedef fonksiyonun
+  adresini ve yakalanan değerlerden oluşan `__env.<id>` struct'ının heap
+  kopyasını `{ fn_ptr, env_ptr }` biçiminde 16-byte frame slot'una yazar;
+  yakalanan aggregate'ler `memcpy` ile taşınır, ortam yoksa `env_ptr = 0`
+  olur. `Callee::Indirect` closure slot'undan fonksiyon ve ortam
+  pointer'larını okuyup `env` pointer'ını Win64 ABI'sinde gizli ilk argüman
+  olarak geçirir; skaler ve aggregate (sret) dönüşler desteklenir. Closure
+  değerleri parametre, dönüş ve yüksek mertebeden çağrı zincirlerinde
+  taşınabilir.
+- **Protokol dispatch**: `WrapProtocol` operand değerini heap'te kopyalayıp
+  `{ tag, boxed_ptr }` üretir; `ProtocolTag` ilk 8 baytı `i64` olarak okur,
+  `UnwrapProtocol` ikinci 8 baytı pointer olarak alıp hedef tipi yükler.
+  `lower.rs`'in ürettiği etiket karşılaştırma zinciri
+  `SwitchInt`/`Downcast`/somut metot çağrısıyla çalışır; protokol değerleri
+  parametre, dönüş (sret) ve yerel değişken olarak taşınabilir.
+- **Intrinsics**: `mem.copy`/`mem.fill` MIR'de `Callee::Intrinsic` olarak
+  düşürülür; x64 backend bunları sırasıyla `memcpy` ve `memset` çağrılarına
+  indirger. Bilinmeyen intrinsics açık `Unsupported` raporlar.
+- **Testler**: x64 entegrasyon testleri protokol dispatch'ini, protokol
+  değerlerinin fonksiyonlar arasında taşınmasını, lambda/closure ve fonksiyon
+  değerlerini (yakalama, mutable yakalama, iç içe closure, closure argüman ve
+  dönüşleri), `mem.copy`/`mem.fill`'i çalıştırır; assembly'de closure ortamı
+  için `malloc`, dolaylı `call r11`, protokol etiket karşılaştırması ve
+  intrinsics için `memcpy`/`memset` çağrılarını doğrular. MIR lowering testi
+  `mem.copy`/`mem.fill`'in `Callee::Intrinsic` olarak düştüğünü denetler.
+
+Halen kapsam dışı MIR yapıları (aggregate enum payload'ları, `Constant::Nil`,
+bilinmeyen intrinsics, register allocation) açık `Unsupported` hatalarıyla
+raporlanır ve sonraki P2 dilimlerinde ele alınır. Tamsayı `**` iki backend'de
+de henüz desteklenmez; VM'in bilinen skalar sapmaları (ör. `char`
+yazdırma/cast, `u8` trunc, float `%`) x64/LLVM hattında görülmez.
 
 ## Sonraki adım
 
-P1, P2.1, P2.2 ve P2.3 tamamlandı. Sonraki adımlar:
+P1 ve P2.1–P2.4 tamamlandı. Sonraki adımlar:
 
-1. P2.4–P2.6: closure/protokol ve intrinsics, register allocation/peephole,
-   object üretimi ve parite.
+1. P2.5–P2.6: linear-scan register allocation ve peephole iyileştirmeleri,
+   object üretimi, toolchain bağımsızlığı ve LLVM paritesi.
 2. `--backend mir` / `--backend x64` yollarını varsayılan yapmadan önce kapsam
    paritesi ve bilinen front-end/VM farklarının kapatılması.
 

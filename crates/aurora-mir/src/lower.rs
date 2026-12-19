@@ -3637,6 +3637,13 @@ impl<'sig, 'ast> FunctionLowerer<'sig, 'ast> {
             (Callee::Function(name), params)
         };
 
+        let callee = match callee {
+            Callee::Function(name) if matches!(name.as_str(), "mem.copy" | "mem.fill") => {
+                Callee::Intrinsic(name)
+            }
+            other => other,
+        };
+
         let mut operands = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
             let expected = expected_params

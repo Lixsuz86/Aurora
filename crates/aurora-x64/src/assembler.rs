@@ -32,6 +32,8 @@ fn is_aggregate_value(ty: &MirType) -> bool {
         MirType::Struct(_)
             | MirType::Enum(_)
             | MirType::Tuple(_)
+            | MirType::Protocol(_)
+            | MirType::Function { .. }
             | MirType::Array { size: Some(_), .. }
     )
 }
@@ -391,6 +393,22 @@ impl FunctionEmitter<'_> {
             Rvalue::Aggregate { kind, fields } => {
                 self.emit_aggregate_into_slot(kind, fields, dest_ty, dest_slot)
             }
+            Rvalue::Closure {
+                function,
+                env_struct,
+                captures,
+            } => self.emit_closure_into_slot(function, env_struct.as_deref(), captures, dest_slot),
+            Rvalue::WrapProtocol { operand, tag, .. } => {
+                self.emit_wrap_protocol_into_slot(operand, *tag, dest_slot)
+            }
+            Rvalue::UnwrapProtocol { operand, target } => {
+                if target != dest_ty {
+                    return Err(X64Error::Unsupported(format!(
+                        "protocol unwrap produces `{target}` but destination has type `{dest_ty}`"
+                    )));
+                }
+                self.emit_unwrap_protocol_into_slot(operand, target, dest_slot)
+            }
             Rvalue::Unary {
                 op: UnOp::Deref,
                 operand,
@@ -424,6 +442,146 @@ impl FunctionEmitter<'_> {
                 describe_rvalue(other)
             ))),
         }
+    }
+
+    fn emit_closure_into_slot(
+        &mut self,
+        function: &str,
+        env_struct: Option<&str>,
+        captures: &[(String, Operand)],
+        dest_slot: usize,
+    ) -> Result<(), X64Error> {
+        let id = self.function_ids.get(function).copied().ok_or_else(|| {
+            X64Error::Unsupported(format!(
+                "closure function `{function}` is not defined in the MIR module"
+            ))
+        })?;
+
+        let mut env_slot = None;
+        if let Some(env_name) = env_struct {
+            if !captures.is_empty() {
+                let env_ty = MirType::Struct(env_name.to_string());
+                let size = layout::size_of(self.module, &env_ty).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "closure environment `{env_name}` has no finite native layout"
+                    ))
+                })?;
+                let allocated = self.alloc_slot(8, 8);
+                self.line(&format!("mov rcx, {}", size.max(1)));
+                self.line("call malloc");
+                self.line(&format!("mov qword ptr {}, rax", slot_addr(allocated)));
+
+                let definition = self.module.struct_def(env_name).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "closure environment `{env_name}` is not defined in the MIR module"
+                    ))
+                })?;
+                for (name, operand) in captures {
+                    let field_index = definition
+                        .fields
+                        .iter()
+                        .position(|field| &field.name == name)
+                        .ok_or_else(|| {
+                            X64Error::Unsupported(format!(
+                                "closure environment `{env_name}` has no field `{name}`"
+                            ))
+                        })?;
+                    let (offset, field_ty) =
+                        layout::struct_field_offset(self.module, env_name, field_index)
+                            .ok_or_else(|| {
+                                X64Error::Unsupported(format!(
+                                    "closure environment `{env_name}` has no finite layout for field `{name}`"
+                                ))
+                            })?;
+                    let value = self.eval_operand(operand)?;
+                    let value = self.coerce_value(value, &field_ty)?;
+                    self.line(&format!("mov r11, qword ptr {}", slot_addr(allocated)));
+                    if offset > 0 {
+                        self.line(&format!("add r11, {offset}"));
+                    }
+                    if is_aggregate_value(&field_ty) {
+                        let size = layout::size_of(self.module, &field_ty).ok_or_else(|| {
+                            X64Error::Unsupported(format!(
+                                "captured value of type `{field_ty}` has no finite native layout"
+                            ))
+                        })?;
+                        if size > 0 {
+                            self.line(&format!("lea r10, [rbp - {}]", value.offset));
+                            self.emit_memcpy_regs(size);
+                        }
+                    } else {
+                        self.load_from(&slot_addr(value.offset), &field_ty)?;
+                        self.store_to("[r11]", &field_ty)?;
+                    }
+                }
+                env_slot = Some(allocated);
+            }
+        }
+
+        self.line(&format!("lea rax, [rip + aurora_fn_{id}]"));
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(dest_slot)));
+        match env_slot {
+            Some(slot) => self.line(&format!("mov rax, qword ptr {}", slot_addr(slot))),
+            None => self.line("xor eax, eax"),
+        }
+        let env_dest = Self::frame_address_at_offset(dest_slot, 8)?;
+        self.line(&format!("mov qword ptr {env_dest}, rax"));
+        Ok(())
+    }
+
+    fn emit_wrap_protocol_into_slot(
+        &mut self,
+        operand: &Operand,
+        tag: i64,
+        dest_slot: usize,
+    ) -> Result<(), X64Error> {
+        let value = self.eval_operand(operand)?;
+        let value_ty = value.ty.clone();
+        let size = layout::size_of(self.module, &value_ty).ok_or_else(|| {
+            X64Error::Unsupported(format!(
+                "protocol operand of type `{value_ty}` has no finite native layout"
+            ))
+        })?;
+        let allocated = self.alloc_slot(8, 8);
+        self.line(&format!("mov rcx, {}", size.max(1)));
+        self.line("call malloc");
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(allocated)));
+        if size > 0 {
+            if is_aggregate_value(&value_ty) {
+                self.line(&format!("lea r10, [rbp - {}]", value.offset));
+                self.line(&format!("mov r11, qword ptr {}", slot_addr(allocated)));
+                self.emit_memcpy_regs(size);
+            } else {
+                self.load_from(&slot_addr(value.offset), &value_ty)?;
+                self.line(&format!("mov r11, qword ptr {}", slot_addr(allocated)));
+                self.store_to("[r11]", &value_ty)?;
+            }
+        }
+        self.mov_imm64(tag as u64);
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(dest_slot)));
+        let pointer_dest = Self::frame_address_at_offset(dest_slot, 8)?;
+        self.line(&format!("mov rax, qword ptr {}", slot_addr(allocated)));
+        self.line(&format!("mov qword ptr {pointer_dest}, rax"));
+        Ok(())
+    }
+
+    fn emit_unwrap_protocol_into_slot(
+        &mut self,
+        operand: &Operand,
+        target: &MirType,
+        dest_slot: usize,
+    ) -> Result<(), X64Error> {
+        let protocol = self.eval_operand(operand)?;
+        let size = layout::size_of(self.module, target).ok_or_else(|| {
+            X64Error::Unsupported(format!(
+                "protocol target type `{target}` has no finite native layout"
+            ))
+        })?;
+        let pointer_slot = Self::frame_address_at_offset(protocol.offset, 8)?;
+        self.line(&format!("mov r10, qword ptr {pointer_slot}"));
+        self.line(&format!("lea r11, [rbp - {dest_slot}]"));
+        self.emit_memcpy_regs(size);
+        Ok(())
     }
 
     fn emit_aggregate_into_slot(
@@ -684,16 +842,37 @@ impl FunctionEmitter<'_> {
                 )))
             }
             Rvalue::WrapProtocol { .. } => Err(X64Error::Unsupported(
-                "protocol boxing is not supported by the x86-64 backend yet".to_string(),
+                "protocol boxing must target a protocol value in the x86-64 backend".to_string(),
             )),
-            Rvalue::ProtocolTag(_) => Err(X64Error::Unsupported(
-                "protocol tags are not supported by the x86-64 backend yet".to_string(),
-            )),
-            Rvalue::UnwrapProtocol { .. } => Err(X64Error::Unsupported(
-                "protocol unwrapping is not supported by the x86-64 backend yet".to_string(),
-            )),
+            Rvalue::ProtocolTag(operand) => {
+                let protocol = self.eval_operand(operand)?;
+                if !matches!(protocol.ty, MirType::Protocol(_)) {
+                    return Err(X64Error::Unsupported(format!(
+                        "cannot read a protocol tag from MIR type `{}`",
+                        protocol.ty
+                    )));
+                }
+                self.line(&format!(
+                    "mov rax, qword ptr {}",
+                    slot_addr(protocol.offset)
+                ));
+                self.coerce_result(&MirType::i64(), dest_ty)
+            }
+            Rvalue::UnwrapProtocol { operand, target } => {
+                let protocol = self.eval_operand(operand)?;
+                if !matches!(protocol.ty, MirType::Protocol(_)) {
+                    return Err(X64Error::Unsupported(format!(
+                        "cannot unwrap MIR type `{}`",
+                        protocol.ty
+                    )));
+                }
+                let pointer_slot = Self::frame_address_at_offset(protocol.offset, 8)?;
+                self.line(&format!("mov r11, qword ptr {pointer_slot}"));
+                self.load_from("[r11]", target)?;
+                self.coerce_result(target, dest_ty)
+            }
             Rvalue::Closure { .. } => Err(X64Error::Unsupported(
-                "closures are not supported by the x86-64 backend yet".to_string(),
+                "closures must target a function value in the x86-64 backend".to_string(),
             )),
         }
     }
@@ -1156,6 +1335,12 @@ impl FunctionEmitter<'_> {
                 if name == "mem.free" {
                     return self.emit_native_call("av_native_free", args, dest_ty);
                 }
+                if matches!(
+                    name.as_str(),
+                    "mem.copy" | "mem::copy" | "mem.fill" | "mem::fill"
+                ) {
+                    return self.emit_mem_intrinsic(name, args, dest_ty);
+                }
                 let native_name = name.replace('.', "::");
                 let Some(symbol) = aurora_runtime::natives::symbol(&native_name) else {
                     return Err(X64Error::Unsupported(format!(
@@ -1168,12 +1353,11 @@ impl FunctionEmitter<'_> {
                 let (symbol, values, return_ty) = self.prepare_method_call(receiver, name, args)?;
                 self.emit_user_call_result(&symbol, &values, &return_ty, dest_ty, None)
             }
-            Callee::Indirect(_) => Err(X64Error::Unsupported(
-                "indirect calls are not supported by the x86-64 backend yet".to_string(),
-            )),
-            Callee::Intrinsic(name) => Err(X64Error::Unsupported(format!(
-                "intrinsic `{name}` is not supported by the x86-64 backend yet"
-            ))),
+            Callee::Indirect(callee) => {
+                let (fn_slot, values, return_ty) = self.prepare_indirect_call(callee, args)?;
+                self.emit_indirect_call_result(fn_slot, &values, &return_ty, dest_ty, None)
+            }
+            Callee::Intrinsic(name) => self.emit_mem_intrinsic(name, args, dest_ty),
         }
     }
 
@@ -1209,12 +1393,163 @@ impl FunctionEmitter<'_> {
             Callee::Function(name) => Err(X64Error::Unsupported(format!(
                 "call to `{name}` cannot produce aggregate value `{dest_ty}` in the x86-64 backend yet"
             ))),
-            Callee::Indirect(_) => Err(X64Error::Unsupported(
-                "indirect calls are not supported by the x86-64 backend yet".to_string(),
-            )),
+            Callee::Indirect(callee) => {
+                let (fn_slot, values, return_ty) = self.prepare_indirect_call(callee, args)?;
+                self.emit_indirect_call_result(
+                    fn_slot,
+                    &values,
+                    &return_ty,
+                    dest_ty,
+                    Some(dest_slot),
+                )
+            }
             Callee::Intrinsic(name) => Err(X64Error::Unsupported(format!(
-                "intrinsic `{name}` is not supported by the x86-64 backend yet"
+                "intrinsic `{name}` cannot produce aggregate value `{dest_ty}` in the x86-64 backend yet"
             ))),
+        }
+    }
+
+    fn prepare_indirect_call(
+        &mut self,
+        callee: &Operand,
+        args: &[Operand],
+    ) -> Result<(usize, Vec<ValueSlot>, MirType), X64Error> {
+        let closure = self.eval_operand(callee)?;
+        let MirType::Function {
+            params,
+            return_type,
+        } = closure.ty.clone()
+        else {
+            return Err(X64Error::Unsupported(format!(
+                "indirect call target has non-function MIR type `{}`",
+                closure.ty
+            )));
+        };
+        if args.len() != params.len() {
+            return Err(X64Error::Unsupported(format!(
+                "indirect call passes {} arguments but the function type expects {}",
+                args.len(),
+                params.len()
+            )));
+        }
+
+        let fn_slot = self.alloc_slot(8, 8);
+        self.line(&format!("mov rax, qword ptr {}", slot_addr(closure.offset)));
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(fn_slot)));
+        let env_slot = self.alloc_slot(8, 8);
+        let env_source = Self::frame_address_at_offset(closure.offset, 8)?;
+        self.line(&format!("mov rax, qword ptr {env_source}"));
+        self.line(&format!("mov qword ptr {}, rax", slot_addr(env_slot)));
+
+        let mut values = Vec::with_capacity(args.len() + 1);
+        values.push(ValueSlot {
+            offset: env_slot,
+            ty: MirType::Ptr {
+                inner: Box::new(MirType::Unit),
+                mutable: false,
+            },
+        });
+        for (arg, param_ty) in args.iter().zip(&params) {
+            let value = self.eval_operand(arg)?;
+            values.push(self.coerce_value(value, param_ty)?);
+        }
+        Ok((fn_slot, values, *return_type))
+    }
+
+    fn emit_indirect_call_result(
+        &mut self,
+        fn_slot: usize,
+        values: &[ValueSlot],
+        return_ty: &MirType,
+        dest_ty: &MirType,
+        aggregate_dest: Option<usize>,
+    ) -> Result<(), X64Error> {
+        if is_aggregate_value(return_ty) {
+            let dest_slot = if let Some(slot) = aggregate_dest {
+                if !matches!(dest_ty, MirType::Unit | MirType::Never) && dest_ty != return_ty {
+                    return Err(X64Error::Unsupported(format!(
+                        "indirect call returns `{return_ty}` but destination has type `{dest_ty}`"
+                    )));
+                }
+                slot
+            } else if matches!(dest_ty, MirType::Unit | MirType::Never) {
+                let layout = layout::layout_of(self.module, return_ty).ok_or_else(|| {
+                    X64Error::Unsupported(format!(
+                        "return type `{return_ty}` has no finite native layout"
+                    ))
+                })?;
+                let size = usize::try_from(layout.size).unwrap_or(usize::MAX).max(1);
+                let align = usize::try_from(layout.align.max(1)).unwrap_or(1);
+                self.alloc_slot(size, align)
+            } else {
+                return Err(X64Error::Unsupported(format!(
+                    "indirect call returns aggregate `{return_ty}` but destination has type `{dest_ty}`"
+                )));
+            };
+            self.prepare_call_arguments(values)?;
+            self.line(&format!("lea r10, [rbp - {dest_slot}]"));
+            self.line(&format!("mov r11, qword ptr {}", slot_addr(fn_slot)));
+            self.line("call r11");
+            return Ok(());
+        }
+
+        self.prepare_call_arguments(values)?;
+        self.line(&format!("mov r11, qword ptr {}", slot_addr(fn_slot)));
+        self.line("call r11");
+        self.normalize_type(return_ty)?;
+        if matches!(dest_ty, MirType::Unit | MirType::Never) {
+            return Ok(());
+        }
+        self.coerce_result(return_ty, dest_ty)
+    }
+
+    fn emit_mem_intrinsic(
+        &mut self,
+        name: &str,
+        args: &[Operand],
+        dest_ty: &MirType,
+    ) -> Result<(), X64Error> {
+        let normalized = name.replace("::", ".");
+        let operation = match normalized.as_str() {
+            "mem.copy" => "copy",
+            "mem.fill" => "fill",
+            _ => {
+                return Err(X64Error::Unsupported(format!(
+                    "intrinsic `{name}` is not supported by the x86-64 backend yet"
+                )));
+            }
+        };
+        if args.len() != 3 {
+            return Err(X64Error::Unsupported(format!(
+                "intrinsic `{name}` expects 3 arguments but got {}",
+                args.len()
+            )));
+        }
+        let dest = self.eval_operand(&args[0])?;
+        let value = self.eval_operand(&args[1])?;
+        let len = self.eval_operand(&args[2])?;
+
+        self.load_from(&slot_addr(dest.offset), &dest.ty)?;
+        self.line("mov rcx, rax");
+        self.load_from(&slot_addr(value.offset), &value.ty)?;
+        if operation == "copy" {
+            self.line("mov rdx, rax");
+        } else {
+            self.line("mov edx, eax");
+        }
+        self.load_from(&slot_addr(len.offset), &len.ty)?;
+        self.line("mov r8, rax");
+        self.line(if operation == "copy" {
+            "call memcpy"
+        } else {
+            "call memset"
+        });
+        if matches!(dest_ty, MirType::Unit | MirType::Never) {
+            Ok(())
+        } else {
+            Err(X64Error::Unsupported(format!(
+                "intrinsic `{name}` produces `unit`, not `{dest_ty}`"
+            )))
         }
     }
 
