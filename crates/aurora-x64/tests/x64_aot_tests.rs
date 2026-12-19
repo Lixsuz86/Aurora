@@ -1190,3 +1190,306 @@ def main() {
     assert!(assembly.contains("call av_native_free"), "{assembly}");
     assert!(!assembly.contains("bytecode"), "{assembly}");
 }
+
+fn assembly_function(assembly: &str, id: usize) -> &str {
+    let header = format!("aurora_fn_{id}:");
+    let start = assembly
+        .find(&header)
+        .unwrap_or_else(|| panic!("missing {header}\n{assembly}"));
+    let rest = &assembly[start..];
+    let end = rest[header.len()..]
+        .find("\naurora_fn_")
+        .map_or(rest.len(), |index| header.len() + index + 1);
+    &rest[..end]
+}
+
+const CALLEE_SAVED: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
+
+#[test]
+fn x64_allocates_callee_saved_registers_and_restores_them() {
+    let module = lower(
+        r"
+def bump(x: i64) -> i64 {
+    x * 2 + 1
+}
+
+def stress(n: i64) -> i64 {
+    var a = 3
+    var b = 5
+    var c = 7
+    var d = 9
+    var e = 11
+    var f = 13
+    var g = 17
+    var h = 19
+    var i = 0
+    var acc = 0
+    while i < n {
+        a = a + bump(i)
+        b = b + a
+        c = c + b
+        d = d + c
+        e = e + d
+        f = f + e
+        g = g + f
+        h = h + g
+        acc = acc + a + b + c + d + e + f + g + h
+        i = i + 1
+    }
+    acc + a + b + c + d + e + f + g + h
+}
+
+def main() {
+    println(stress(6))
+}
+",
+    );
+    let assembly = compile_assembly_text(&module).unwrap();
+    let stress = assembly_function(&assembly, 2);
+
+    let saved: Vec<&str> = CALLEE_SAVED
+        .iter()
+        .copied()
+        .filter(|register| {
+            stress.lines().any(|line| {
+                let trimmed = line.trim();
+                trimmed.starts_with("mov qword ptr [rbp -")
+                    && trimmed.ends_with(&format!(", {register}"))
+            })
+        })
+        .collect();
+    assert!(
+        saved.len() >= 4,
+        "expected loop locals to occupy callee-saved registers:\n{stress}"
+    );
+
+    for register in &saved {
+        let save_count = stress
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim();
+                trimmed.starts_with("mov qword ptr [rbp -")
+                    && trimmed.ends_with(&format!(", {register}"))
+            })
+            .count();
+        let restore_count = stress
+            .lines()
+            .filter(|line| {
+                line.trim()
+                    .starts_with(&format!("mov {register}, qword ptr [rbp -"))
+            })
+            .count();
+        assert_eq!(
+            save_count, 1,
+            "missing prologue save for {register}:\n{stress}"
+        );
+        assert_eq!(
+            restore_count, 1,
+            "missing epilogue restore for {register}:\n{stress}"
+        );
+        let used_in_body = stress
+            .lines()
+            .filter(|line| !line.contains("qword ptr [rbp -"))
+            .any(|line| {
+                line.split(|character: char| !character.is_ascii_alphanumeric())
+                    .any(|token| token == *register)
+            });
+        assert!(
+            used_in_body,
+            "saved register {register} is not used in the body"
+        );
+    }
+}
+
+#[test]
+fn x64_promotes_scalar_slots_and_applies_peephole_cleanup() {
+    let module = lower(
+        r"
+def add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+def main() {
+    println(add(2, 3))
+}
+",
+    );
+    let assembly = compile_assembly_text(&module).unwrap();
+    let add = assembly_function(&assembly, 1);
+
+    let frame_lines: Vec<&str> = add.lines().filter(|line| line.contains("[rbp -")).collect();
+    assert!(
+        !frame_lines.is_empty(),
+        "add should save and restore at least one callee-saved register:\n{add}"
+    );
+    assert_eq!(
+        frame_lines.len() % 2,
+        0,
+        "unexpected frame slot traffic in add:\n{add}"
+    );
+    for line in &frame_lines {
+        let trimmed = line.trim();
+        let is_save = trimmed.starts_with("mov qword ptr [rbp -")
+            && CALLEE_SAVED
+                .iter()
+                .any(|register| trimmed.ends_with(&format!(", {register}")));
+        let is_restore = CALLEE_SAVED
+            .iter()
+            .any(|register| trimmed.starts_with(&format!("mov {register}, qword ptr [rbp -")));
+        assert!(
+            is_save || is_restore,
+            "parameter slot should be promoted to a register:\n{line}\n{add}"
+        );
+    }
+
+    let lines: Vec<&str> = assembly
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for pair in lines.windows(2) {
+        if let Some(target) = pair[0].strip_prefix("jmp ") {
+            let target = target.trim();
+            if !target.contains("_tmp") {
+                assert_ne!(
+                    pair[1],
+                    format!("{target}:"),
+                    "fallthrough jump was not removed: {}",
+                    pair[0]
+                );
+            }
+        }
+        if let (Some(first), Some(second)) = (register_move(pair[0]), register_move(pair[1])) {
+            assert!(
+                first != second,
+                "redundant consecutive copy was not removed: {}",
+                pair[0]
+            );
+            if is_full_gpr(first.0) && is_full_gpr(first.1) {
+                assert!(
+                    !(second.0 == first.1 && second.1 == first.0),
+                    "redundant swap copies were not removed: {}, {}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+}
+
+fn register_move(line: &str) -> Option<(&str, &str)> {
+    let operands = line.strip_prefix("mov ")?.trim();
+    let (destination, source) = operands.split_once(',')?;
+    let destination = destination.trim();
+    let source = source.trim();
+    if destination.contains('[')
+        || source.contains('[')
+        || !source.starts_with(|character: char| character.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some((destination, source))
+}
+
+fn is_full_gpr(name: &str) -> bool {
+    matches!(
+        name,
+        "rax"
+            | "rcx"
+            | "rdx"
+            | "rbx"
+            | "rsp"
+            | "rbp"
+            | "rsi"
+            | "rdi"
+            | "r8"
+            | "r9"
+            | "r10"
+            | "r11"
+            | "r12"
+            | "r13"
+            | "r14"
+            | "r15"
+    )
+}
+
+#[test]
+fn x64_runs_register_allocated_loops_calls_floats_and_narrow_values() {
+    if find_clang().is_none() {
+        eprintln!("clang not available; skipping x86-64 execution test");
+        return;
+    }
+
+    let module = lower(
+        r#"
+def bump(x: i64) -> i64 {
+    x * 2 + 1
+}
+
+def stress(n: i64) -> i64 {
+    var a = 3
+    var b = 5
+    var c = 7
+    var d = 9
+    var e = 11
+    var f = 13
+    var i = 0
+    var acc = 0
+    while i < n {
+        a = a + bump(i)
+        b = b + a
+        c = c + b
+        d = d + c
+        e = e + d
+        f = f + e
+        acc = acc + a + b + c + d + e + f
+        i = i + 1
+    }
+    acc + a + b + c + d + e + f
+}
+
+def floats(n: i64) -> f64 {
+    var acc: f64 = 0.5
+    var step: f64 = 1.25
+    var i: i64 = 0
+    while i < n {
+        acc = acc + step * (i as f64) - 0.125
+        i = i + 1
+    }
+    acc
+}
+
+def narrow(flag: bool, c: char) -> i64 {
+    var b: bool = flag
+    var x: i8 = -7
+    var y: u8 = 250
+    var z: char = c
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < 4 {
+        x = (x as i64 + 3) as i8
+        y = (y as i64 + 5) as u8
+        z = (z as i64 + 1) as char
+        if b {
+            total = total + (x as i64) + (y as i64) + (z as i64)
+        } else {
+            total = total - (x as i64) + (y as i64) + (z as i64)
+        }
+        i = i + 1
+    }
+    total
+}
+
+def main() {
+    println("stress:", stress(8))
+    println("floats:", floats(5))
+    println("narrow:", narrow(true, 'A'), narrow(false, 'a'))
+}
+"#,
+    );
+
+    assert_eq!(
+        run_x64(&module, "register-allocation"),
+        "stress: 58040\nfloats: 12.375\nnarrow: 554 678\n"
+    );
+}

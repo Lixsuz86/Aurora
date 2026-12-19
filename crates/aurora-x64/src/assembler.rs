@@ -2,6 +2,7 @@
 
 use crate::abi;
 use crate::layout;
+use crate::optimize::{self, SlotAllocation};
 use crate::X64Error;
 use aurora_mir::{
     AggregateKind, BinOp, BlockId, Callee, Constant, Function, MirType, Module, Operand, Place,
@@ -82,6 +83,7 @@ pub fn generate_assembly(module: &Module) -> Result<String, X64Error> {
             function_ids: &function_ids,
             string_ids: &string_ids,
             local_slots: Vec::new(),
+            slots: Vec::new(),
             next_offset: 0,
             body: String::new(),
             current_block: 0,
@@ -158,6 +160,7 @@ struct FunctionEmitter<'a> {
     function_ids: &'a BTreeMap<String, usize>,
     string_ids: &'a BTreeMap<String, usize>,
     local_slots: Vec<Option<usize>>,
+    slots: Vec<SlotAllocation>,
     next_offset: usize,
     body: String,
     current_block: BlockId,
@@ -196,14 +199,19 @@ impl FunctionEmitter<'_> {
 
         let epilogue = self.epilogue_label();
         self.label(&epilogue);
-        self.line("mov rsp, rbp");
-        self.line("pop rbp");
-        self.line("ret");
 
+        let optimized = optimize::optimize_body(&self.body, &self.slots);
+        let save_base = abi::align_up(self.next_offset, 8);
+        let saved_count = optimized.saved_registers.len();
+        let saved_bytes = saved_count * 8;
+        let save_slots: Vec<usize> = (1..=saved_count)
+            .map(|index| save_base + index * 8)
+            .collect();
         let frame_size = abi::align_up(
-            self.next_offset + abi::SHADOW_SPACE + self.max_stack_args * 8,
+            save_base + saved_bytes + abi::SHADOW_SPACE + self.max_stack_args * 8,
             16,
         );
+
         let mut out = String::new();
         let _ = writeln!(out, "aurora_fn_{}:", self.id);
         out.push_str("    push rbp\n");
@@ -211,7 +219,16 @@ impl FunctionEmitter<'_> {
         if frame_size > 0 {
             let _ = writeln!(out, "    sub rsp, {frame_size}");
         }
-        out.push_str(&self.body);
+        for (register, slot) in optimized.saved_registers.iter().zip(&save_slots) {
+            let _ = writeln!(out, "    mov qword ptr [rbp - {slot}], {register}");
+        }
+        out.push_str(&optimized.body);
+        for (register, slot) in optimized.saved_registers.iter().zip(&save_slots).rev() {
+            let _ = writeln!(out, "    mov {register}, qword ptr [rbp - {slot}]");
+        }
+        out.push_str("    mov rsp, rbp\n");
+        out.push_str("    pop rbp\n");
+        out.push_str("    ret\n");
         Ok(out)
     }
 
@@ -3095,6 +3112,10 @@ impl FunctionEmitter<'_> {
         let align = align.max(1);
         let size = size.max(1);
         self.next_offset = abi::align_up(self.next_offset.saturating_add(size), align);
+        self.slots.push(SlotAllocation {
+            offset: self.next_offset,
+            size,
+        });
         self.next_offset
     }
 
