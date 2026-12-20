@@ -5,7 +5,10 @@ use aurora_lexer::Lexer;
 use aurora_mir::Module;
 use aurora_parser::Parser;
 use aurora_sema::SemanticAnalyzer;
-use aurora_x64::{compile_assembly_text, compile_module, find_clang, X64Options};
+use aurora_x64::{
+    assemble_text, compile_assembly_text, compile_module, generate_object, toolchain_available,
+    X64Options,
+};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -104,9 +107,32 @@ fn x64_emits_intel_assembly_for_typed_mir() {
 }
 
 #[test]
+fn x64_generates_coff_object_with_backend_encoder() {
+    let module = lower(DIFFERENTIAL_SOURCE);
+    let assembly = compile_assembly_text(&module).unwrap();
+    let object = generate_object(&module).unwrap();
+
+    assert_eq!(&object[0..2], &[0x64, 0x86], "AMD64 COFF machine");
+    assert!(object.windows(5).any(|window| window == b".text"));
+    assert!(object.windows(6).any(|window| window == b".rdata"));
+    assert!(object.windows(4).any(|window| window == b"main"));
+    assert!(object.windows(8).any(|window| window == b"av_print"));
+    // The public text assembler uses the same encoder and produces identical
+    // bytes directly from the emitted assembly.
+    assert_eq!(assemble_text(&assembly).unwrap(), object);
+}
+
+#[test]
+fn x64_rejects_invalid_assembly_text() {
+    let error = assemble_text("main:\n    frobnicate rax\n").unwrap_err();
+    assert!(error.to_string().contains("unsupported x86-64 instruction"));
+    assert!(assemble_text(".section .weird\n").is_err());
+}
+
+#[test]
 fn x64_runs_scalar_and_control_flow_program() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -120,8 +146,8 @@ fn x64_runs_scalar_and_control_flow_program() {
 
 #[test]
 fn x64_runs_fibonacci_and_string_returns() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -154,8 +180,8 @@ def main() {
 
 #[test]
 fn x64_runs_mixed_register_and_stack_arguments() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -176,8 +202,8 @@ def main() {
 
 #[test]
 fn x64_runs_strings_concat_and_print() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -196,8 +222,8 @@ def main() {
 
 #[test]
 fn x64_runs_scalar_widths_casts_and_float_edge_cases() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -308,8 +334,8 @@ parse: 42 -7 2.5 123 true\n"
 
 #[test]
 fn x64_runs_control_flow_edge_cases() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -528,8 +554,8 @@ def main() {
 
 #[test]
 fn x64_runs_struct_fields_methods_and_layouts() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -549,8 +575,8 @@ true 90 -20 125 3.25 -4.75\n\
 
 #[test]
 fn x64_runs_enum_variants_discriminants_and_guards() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -696,8 +722,8 @@ enum-array: 1\n"
 
 #[test]
 fn x64_runs_tuples_fixed_and_dynamic_arrays() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -762,8 +788,8 @@ dyn: 4 1 2 30 4 37\n"
 
 #[test]
 fn x64_runs_raw_memory_pointers_and_references() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -930,8 +956,8 @@ def main() {
 
 #[test]
 fn x64_runs_protocol_dispatch() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -944,8 +970,8 @@ fn x64_runs_protocol_dispatch() {
 
 #[test]
 fn x64_runs_protocol_values_across_functions() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -1005,8 +1031,8 @@ def main() {
 
 #[test]
 fn x64_runs_lambdas_closures_and_function_values() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -1047,8 +1073,8 @@ def main() {
 
 #[test]
 fn x64_runs_closure_arguments_and_returns() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -1101,8 +1127,8 @@ def main() {
 
 #[test]
 fn x64_runs_memory_intrinsics() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 
@@ -1415,8 +1441,8 @@ fn is_full_gpr(name: &str) -> bool {
 
 #[test]
 fn x64_runs_register_allocated_loops_calls_floats_and_narrow_values() {
-    if find_clang().is_none() {
-        eprintln!("clang not available; skipping x86-64 execution test");
+    if !toolchain_available() {
+        eprintln!("C toolchain not available; skipping x86-64 execution test");
         return;
     }
 

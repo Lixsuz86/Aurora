@@ -9,6 +9,19 @@ fn get_aurora_bin() -> &'static str {
     env!("CARGO_BIN_EXE_aurora")
 }
 
+fn find_gcc_on_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        for name in ["gcc", "gcc.exe"] {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn get_repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -347,8 +360,8 @@ fn test_cli_aot_x64_backend_runs_and_matches_vm() {
         if cfg!(windows) { ".exe" } else { "" }
     ));
 
-    if aurora_x64::find_clang().is_none() {
-        eprintln!("clang not available; skipping x64 AOT CLI test");
+    if !aurora_x64::toolchain_available() {
+        eprintln!("C toolchain not available; skipping x64 AOT CLI test");
         return;
     }
 
@@ -394,6 +407,205 @@ fn test_cli_aot_x64_backend_runs_and_matches_vm() {
 }
 
 #[test]
+fn test_cli_aot_default_backend_is_x64() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/01_basics.au");
+    let exe = std::env::temp_dir().join(format!(
+        "aurora_cli_default_{}{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    let _ = fs::remove_file(&exe);
+
+    if !aurora_x64::toolchain_available() {
+        eprintln!("C toolchain not available; skipping default backend CLI test");
+        return;
+    }
+
+    let compile = Command::new(bin)
+        .arg("aot")
+        .arg(&sample)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("Failed to execute aurora aot");
+    assert!(
+        compile.status.success(),
+        "default AOT failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let compile_stdout = String::from_utf8_lossy(&compile.stdout);
+    assert!(
+        compile_stdout.contains("via x86-64"),
+        "default backend should be x86-64, got:\n{compile_stdout}"
+    );
+
+    let native = Command::new(&exe)
+        .output()
+        .expect("Failed to run default AOT binary");
+    let _ = fs::remove_file(&exe);
+    assert!(
+        native.status.success(),
+        "default AOT binary failed:\n{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let vm = Command::new(bin)
+        .arg("run")
+        .arg(&sample)
+        .output()
+        .expect("Failed to run sample on the VM");
+    assert!(vm.status.success());
+    let native_stdout = String::from_utf8_lossy(&native.stdout).replace("\r\n", "\n");
+    let vm_stdout = String::from_utf8_lossy(&vm.stdout).replace("\r\n", "\n");
+    assert_eq!(native_stdout, vm_stdout);
+}
+
+#[test]
+fn test_cli_aot_x64_honors_toolchain_env_and_falls_back() {
+    let bin = get_aurora_bin();
+    let sample = get_repo_root().join("tests/golden/01_basics.au");
+    let exe = std::env::temp_dir().join(format!(
+        "aurora_cli_env_{}{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    let _ = fs::remove_file(&exe);
+
+    let Some(compiler) = find_gcc_on_path().or_else(aurora_x64::find_c_compiler) else {
+        eprintln!("C toolchain not available; skipping toolchain override CLI test");
+        return;
+    };
+
+    let vm = Command::new(bin)
+        .arg("run")
+        .arg(&sample)
+        .output()
+        .expect("Failed to run sample on the VM");
+    assert!(vm.status.success());
+    let vm_stdout = String::from_utf8_lossy(&vm.stdout).replace("\r\n", "\n");
+
+    // Explicit AURORA_CC / AURORA_LINKER overrides take the first candidate
+    // slot and can drive both runtime compilation and linking.
+    let compile = Command::new(bin)
+        .arg("aot")
+        .arg(&sample)
+        .arg("-o")
+        .arg(&exe)
+        .env("AURORA_CC", &compiler)
+        .env("AURORA_LINKER", &compiler)
+        .output()
+        .expect("Failed to execute aurora aot with toolchain overrides");
+    assert!(
+        compile.status.success(),
+        "AOT with toolchain overrides failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let native = Command::new(&exe)
+        .output()
+        .expect("Failed to run override AOT binary");
+    let _ = fs::remove_file(&exe);
+    assert!(native.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout).replace("\r\n", "\n"),
+        vm_stdout
+    );
+
+    // An unavailable override falls back to the discovered toolchain instead
+    // of disabling native compilation outright.
+    let missing =
+        std::env::temp_dir().join(format!("aurora-missing-toolchain-{}", std::process::id()));
+    let compile = Command::new(bin)
+        .arg("aot")
+        .arg(&sample)
+        .arg("-o")
+        .arg(&exe)
+        .env("AURORA_CC", &missing)
+        .env("AURORA_LINKER", &missing)
+        .output()
+        .expect("Failed to execute aurora aot with missing toolchain overrides");
+    assert!(
+        compile.status.success(),
+        "AOT fallback from unavailable overrides failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let native = Command::new(&exe)
+        .output()
+        .expect("Failed to run fallback AOT binary");
+    let _ = fs::remove_file(&exe);
+    assert!(native.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout).replace("\r\n", "\n"),
+        vm_stdout
+    );
+}
+
+#[test]
+fn test_cli_aot_x64_matches_llvm_on_supported_programs() {
+    let bin = get_aurora_bin();
+    if !aurora_x64::toolchain_available() || aurora_codegen::find_clang().is_none() {
+        eprintln!("C toolchain or LLVM not available; skipping x64/LLVM parity CLI test");
+        return;
+    }
+
+    let root = get_repo_root();
+    let programs = [
+        "tests/golden/01_basics.au",
+        "tests/golden/04_control.au",
+        "tests/golden/06_raw_memory.au",
+        "tests/golden/07_generics.au",
+        "examples/algorithms.au",
+        "examples/native_aot.au",
+        "examples/systems_lowlevel.au",
+    ];
+    let pid = std::process::id();
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+
+    for (index, relative) in programs.iter().enumerate() {
+        let source = root.join(relative);
+        let x64_exe = std::env::temp_dir().join(format!("aurora_parity_x64_{pid}_{index}{ext}"));
+        let mir_exe = std::env::temp_dir().join(format!("aurora_parity_mir_{pid}_{index}{ext}"));
+        let _ = fs::remove_file(&x64_exe);
+        let _ = fs::remove_file(&mir_exe);
+
+        let mut outputs = Vec::new();
+        for (backend, exe) in [("x64", &x64_exe), ("mir", &mir_exe)] {
+            let compile = Command::new(bin)
+                .arg("aot")
+                .arg(&source)
+                .arg("--backend")
+                .arg(backend)
+                .arg("-o")
+                .arg(exe)
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("failed to run {backend} AOT for {relative}: {error}")
+                });
+            assert!(
+                compile.status.success(),
+                "{backend} AOT failed for {relative}:\n{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let run = Command::new(exe).output().unwrap_or_else(|error| {
+                panic!("failed to run {backend} binary for {relative}: {error}")
+            });
+            assert!(
+                run.status.success(),
+                "{backend} binary failed for {relative}:\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            outputs.push(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"));
+        }
+        let _ = fs::remove_file(&x64_exe);
+        let _ = fs::remove_file(&mir_exe);
+        assert_eq!(
+            outputs[0], outputs[1],
+            "x64/LLVM output mismatch for {relative}"
+        );
+    }
+}
+
+#[test]
 fn test_cli_aot_x64_emit_asm() {
     let bin = get_aurora_bin();
     let sample = get_repo_root().join("tests/golden/01_basics.au");
@@ -406,8 +618,8 @@ fn test_cli_aot_x64_emit_asm() {
     let _ = fs::remove_file(&exe);
     let _ = fs::remove_file(&asm);
 
-    if aurora_x64::find_clang().is_none() {
-        eprintln!("clang not available; skipping x64 --emit-asm CLI test");
+    if !aurora_x64::toolchain_available() {
+        eprintln!("C toolchain not available; skipping x64 --emit-asm CLI test");
         return;
     }
 
@@ -440,8 +652,8 @@ fn test_cli_aot_x64_emit_asm() {
 #[test]
 fn test_cli_aot_x64_matches_mir_on_scalar_edge_cases() {
     let bin = get_aurora_bin();
-    if aurora_x64::find_clang().is_none() {
-        eprintln!("clang not available; skipping x64/MIR parity CLI test");
+    if !aurora_x64::toolchain_available() {
+        eprintln!("C toolchain not available; skipping x64/MIR parity CLI test");
         return;
     }
 

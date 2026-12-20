@@ -28,12 +28,10 @@ pub fn escape(input: &str) -> String {
 #[must_use]
 pub fn diagnostic_object(diagnostic: &Diagnostic, file: &SourceFile) -> String {
     let location = file.location(diagnostic.span.start);
-    let label = diagnostic
-        .label
-        .as_ref()
-        .map_or_else(|| "null".to_string(), |label| {
-            format!("\"{}\"", escape(label))
-        });
+    let label = diagnostic.label.as_ref().map_or_else(
+        || "null".to_string(),
+        |label| format!("\"{}\"", escape(label)),
+    );
     let hints = diagnostic
         .hints
         .iter()
