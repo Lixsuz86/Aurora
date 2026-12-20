@@ -236,9 +236,7 @@ fn opens_generic(prev: &Token, next: Option<&Token>) -> bool {
 }
 
 fn starts_upper(name: &str) -> bool {
-    name.chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_uppercase())
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
 /// Decides whether `cur` should be preceded by a single space.

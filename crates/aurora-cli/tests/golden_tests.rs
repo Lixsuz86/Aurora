@@ -27,7 +27,11 @@ fn golden_files() -> Vec<PathBuf> {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("au"))
         .collect::<Vec<_>>();
     files.sort();
-    assert!(!files.is_empty(), "no golden files found in {}", dir.display());
+    assert!(
+        !files.is_empty(),
+        "no golden files found in {}",
+        dir.display()
+    );
     files
 }
 

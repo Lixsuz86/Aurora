@@ -165,7 +165,8 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 ### P1.3 MIR → LLVM
 - [x] Skaler MIR→LLVM IR indirgemesi (iN, f32/f64, bool, char, string,
   pointer); `%av` yalnızca runtime sınırında.
-- [x] `aurora aot --backend mir` opt-in yolu; varsayılan hâlâ bytecode.
+- [x] `aurora aot --backend mir` opt-in yolu; varsayılan hâlâ bytecode
+  (P2.6 itibarıyla varsayılan x86-64 backend'i).
 - [x] VM ile native arasında diferansiyel testler (fibonacci, temel
   kontrol akışı, string dönüşleri).
 - [x] Struct/tuple/array layout, aggregate construction ve alan/indeks
@@ -186,9 +187,9 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
 ### P2 — Kendi x86-64 backend'i
 - [x] P2.1: `aurora-x64` crate iskeleti, Win64 ABI modülü, stack-slot tabanlı
   skaler/kontrol akışı lowering'ı, string rodata'sı, `println`/`print` ve
-  `av_*` runtime sınırı, `clang` ile assemble/link hattı,
-  `aurora aot --backend x64` + `--emit-asm`, LLVM/x64 diferansiyel test
-  iskeleti.
+  `av_*` runtime sınırı, başlangıçta `clang` ile assemble/link hattı (P2.6'da
+  kendi encoder/COFF hattıyla değiştirildi), `aurora aot --backend x64` +
+  `--emit-asm`, LLVM/x64 diferansiyel test iskeleti.
 - [x] P2.2: Skaler kapsamın derinleştirilmesi ve kontrol akışı uç durumları:
   tamsayı genişlikleri/wrap/unsigned bölme-kalan, kaydırmalar, bit işlemleri,
   `char`/`bool` karşılaştırma-cast-match, `f32`/`f64` `%`/`**`/NaN ve
@@ -215,8 +216,19 @@ native) aynı tipli temsili paylaşması için MIR ile başlar.
   slot'lar stack'te kalır, prologue/epilogue save-restore üretir. Peephole
   geçişleri slot store→load forwarding, gereksiz kopya/fallthrough `jmp` ve
   ölü frame store elemesi yapar; x64 unit/entegrasyon testleri eklendi.
-- [ ] P2.6: Object üretimi, toolchain bağımsızlığı, LLVM paritesi ve
-  varsayılan backend.
+- [x] P2.6: Object üretimi, toolchain bağımsızlığı, LLVM paritesi ve
+  varsayılan backend: backend-local Intel-sözdizimi x86-64 encoder'ı
+  (`encoder.rs`) ve Windows x64 COFF object yazıcısı (`coff.rs`); aynı bölüm
+  etiketleri doğrudan rel32, dış/bölümler arası hedefler
+  `IMAGE_REL_AMD64_REL32`, `.text`/`.rdata`, sembol/string table ve
+  `generate_object`/`assemble_text` API'leri. `compile_module` kendi object'ini
+  üretip yalnızca `aurora_runtime.c` derlemesi ve linklemeyi sisteme bırakır;
+  `AURORA_CC`/`AURORA_LINKER`, `clang`, `gcc`/`cc`, `lld-link`/`link` adayları
+  arasında hata/unavailable durumunda sırayla fallback yapar. `aurora aot`
+  varsayılanı x86-64 backend'i olur (`--backend bytecode|mir` opt-in);
+  encoder/COFF unit testleri, object/geçersiz assembly testleri, varsayılan
+  backend, toolchain override/fallback ve x64–MIR/LLVM–VM parite CLI testleri
+  eklenir.
 
 > Ayrıntılar: [`docs/mir.md`](docs/mir.md)
 

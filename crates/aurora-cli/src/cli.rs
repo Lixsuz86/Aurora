@@ -6,12 +6,12 @@ use std::path::PathBuf;
 /// Native code generation pipeline selected by `aurora aot`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum AotBackend {
-    /// Existing bytecode-to-LLVM backend (default while MIR parity is built).
-    #[default]
+    /// Existing bytecode-to-LLVM backend (opt-in).
     Bytecode,
-    /// Typed MIR-to-LLVM pipeline (P1, scalar subset).
+    /// Typed MIR-to-LLVM pipeline (opt-in, scalar subset).
     Mir,
-    /// Native x86-64 backend consuming typed MIR directly (P2, Windows x64 first).
+    /// Native x86-64 backend consuming typed MIR directly (default).
+    #[default]
     X64,
 }
 
@@ -81,8 +81,8 @@ pub enum Commands {
         /// Also write the generated x86-64 assembly next to the output
         #[arg(long)]
         emit_asm: bool,
-        /// Code generation pipeline
-        #[arg(long, value_enum, default_value_t = AotBackend::Bytecode)]
+        /// Code generation pipeline (defaults to the native x86-64 backend)
+        #[arg(long, value_enum, default_value_t = AotBackend::X64)]
         backend: AotBackend,
     },
 

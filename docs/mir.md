@@ -244,8 +244,10 @@ P2.1 dilimi uçtan uca hattı kurar:
   `av_*` C ABI'si üzerinden çalışır. String literaller `.rdata` bölümüne
   yerleştirilir.
 - **Toolchain hattı**: üretilen Intel sözdizimi assembly geçici dizine
-  yazılır, `aurora_runtime.c` ile birlikte `clang` kullanılarak derlenip
-  bağlanır. `--emit-asm` üretilen `.s` dosyasını korur.
+  yazılır; başlangıçta `aurora_runtime.c` ile birlikte `clang` kullanılarak
+  derlenip bağlanırdı. P2.6'dan itibaren object backend içindeki
+  encoder/COFF yazıcısıyla üretilir ve yalnızca runtime derleme/linkleme
+  sisteme bırakılır. `--emit-asm` üretilen `.s` dosyasını korur.
 - **Diferansiyel testler**: skaler/kontrol akışı, Fibonacci, string dönüşleri,
   karışık register/stack argümanları ve CLI üzerinden `--backend x64` çıktısı
   VM/LLVM çıktısıyla karşılaştırılır.
@@ -355,19 +357,51 @@ P2.5 dilimi backend-local optimizasyon pass'lerini ekler:
   register'a dönüşmesi, peephole temizliği ve register promotion altında
   döngü/çağrı/float/küçük genişlik çalışma zamanı doğruluğunu denetler.
 
+P2.6 dilimi object üretimini backend içine taşır, toolchain bağımsızlığını
+tamamlar ve x86-64 backend'ini varsayılan yapar:
+
+- **Kendi x86-64 encoder'ı** (`encoder.rs`): backend'in ürettiği Intel
+  sözdizimi assembly alt kümesi satır bazlı ayrıştırılıp doğrudan makine
+  koduna çevrilir; GPR/XMM, bellek operandları (SIB/rip-relative dahil),
+  ALU/bit/kaydırma, genişletme, float/SSE, dallanma, çağrı ve `movabs`
+  biçimleri desteklenir. Aynı bölümdeki etiketler doğrudan rel32 olarak
+  çözülür; dış veya bölümler arası hedefler `IMAGE_REL_AMD64_REL32`
+  relocation'ı olarak kaydedilir.
+- **COFF object yazıcısı** (`coff.rs`): Windows x64 (`IMAGE_FILE_MACHINE_AMD64`)
+  relocatable object üretir. `.text` kodunu, `.rdata` string/veri bölümünü,
+  global/bölüm-içi/undefined sembolleri ve uzun isimler için string table'ı
+  yazar. `generate_object` ve `assemble_text` API'leri dış assembler
+  çağırmadan object döndürür; `aurora` hattı runtime'ı derlemek ve linklemek
+  dışında sisteme bağımlı değildir.
+- **Toolchain bağımsızlığı ve fallback**: `aurora_runtime.c` yalnızca sistem C
+  derleyicisiyle `-c` ile derlenir, ardından modül ve runtime object'leri
+  aday linkerlarla bağlanır. Aday sırası `AURORA_CC`/`AURORA_LINKER`, `clang`,
+  `gcc`/`cc`, `lld-link`/`link` ve bilinen kurulum yollarıdır; bulunamayan
+  veya başarısız olan adaylarda sıradaki denenir. Clang sürücüsüyle
+  derleme/linklemede `-Wno-override-module` geçirilir.
+- **Varsayılan backend**: `aurora aot` artık varsayılan olarak tipli MIR
+  tüketen x86-64 backend'ini kullanır; LLVM (bytecode) ve MIR→LLVM yolları
+  `--backend bytecode` / `--backend mir` ile opt-in kalır. `--emit-asm` x64
+  assembly'ini korur.
+- **Testler**: encoder/COFF unit testleri instruction byte'larını, etiket ve
+  relocation çözümünü, COFF header/bölüm/sembol/string table'ını doğrular;
+  x64 entegrasyon testleri object üretimini ve geçersiz assembly reddini
+  kapsar. CLI testleri varsayılan backend'in x86-64 olduğunu, `AURORA_CC`/
+  `AURORA_LINKER` override ve fallback'ini, x64 çıktısının desteklenen
+  programlarda MIR/LLVM ve VM çıktısıyla paritesini doğrular.
+
 Halen kapsam dışı MIR yapıları (aggregate enum payload'ları, `Constant::Nil`,
-bilinmeyen intrinsics) açık `Unsupported` hatalarıyla raporlanır ve sonraki P2
-dilimlerinde ele alınır. Tamsayı `**` iki backend'de de henüz desteklenmez;
-VM'in bilinen skalar sapmaları (ör. `char` yazdırma/cast, `u8` trunc, float
-`%`) x64/LLVM hattında görülmez.
+bilinmeyen intrinsics) açık `Unsupported` hatalarıyla raporlanır. x64 hedefi
+Windows x64 MS ABI'dır; cross-target (`--target`), `--lto` ve System V ABI
+henüz desteklenmez. Tamsayı `**` iki backend'de de henüz desteklenmez; VM'in
+bilinen skalar sapmaları (ör. `char` yazdırma/cast, `u8` trunc, float `%`)
+x64/LLVM hattında görülmez.
 
 ## Sonraki adım
 
-P1 ve P2.1–P2.5 tamamlandı. Sonraki adımlar:
+P1 ve P2 (P2.1–P2.6) tamamlandı. Sonraki adımlar:
 
-1. P2.6: object üretimi, toolchain bağımsızlığı, LLVM paritesi ve varsayılan
-   backend.
-2. `--backend mir` / `--backend x64` yollarını varsayılan yapmadan önce kapsam
-   paritesi ve bilinen front-end/VM farklarının kapatılması.
-
-Kendi x86-64 backend'i, MIR oturduğu için aynı temsil üzerinden ilerler.
+1. x64 backend kapsamını genişletme: System V ABI, cross-target ve `--lto`
+   desteği.
+2. LLVM/bytecode ve VM yollarındaki bilinen kapsam farklarının (ör. LLVM'de
+   bazı aggregate/protocol örnekleri, VM'in skaler sapmaları) kapatılması.

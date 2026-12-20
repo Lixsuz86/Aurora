@@ -109,8 +109,9 @@ pub fn migrate_source(source: &str) -> MigrationReport {
                 ));
             }
             TokenKind::Let
-                if next_code(&tokens, index)
-                    .is_some_and(|n| is_ident(&tokens[n], "mut") || tokens[n].kind == TokenKind::Mut) =>
+                if next_code(&tokens, index).is_some_and(|n| {
+                    is_ident(&tokens[n], "mut") || tokens[n].kind == TokenKind::Mut
+                }) =>
             {
                 let mutable = next_code(&tokens, index).unwrap_or(index);
                 edits.push(Edit {
@@ -164,7 +165,8 @@ pub fn migrate_source(source: &str) -> MigrationReport {
                 }
             }
             TokenKind::DoubleColon => {
-                let is_generic = next_code(&tokens, index).is_some_and(|n| tokens[n].kind == TokenKind::Lt);
+                let is_generic =
+                    next_code(&tokens, index).is_some_and(|n| tokens[n].kind == TokenKind::Lt);
                 if !is_generic {
                     edits.push(Edit {
                         start: token.span.start,
@@ -193,9 +195,9 @@ pub fn migrate_source(source: &str) -> MigrationReport {
             }
             TokenKind::Ampersand => {
                 if is_expression_start(prev_unary(&tokens, index).map(|p| &tokens[p])) {
-                    let (end, replacement) = if next_code(&tokens, index)
-                        .is_some_and(|n| is_ident(&tokens[n], "mut") || tokens[n].kind == TokenKind::Mut)
-                    {
+                    let (end, replacement) = if next_code(&tokens, index).is_some_and(|n| {
+                        is_ident(&tokens[n], "mut") || tokens[n].kind == TokenKind::Mut
+                    }) {
                         (
                             tokens[next_code(&tokens, index).unwrap_or(index)].span.end,
                             "ref mut".to_string(),
@@ -228,8 +230,13 @@ pub fn migrate_source(source: &str) -> MigrationReport {
                     }
                 }
             }
-            TokenKind::Yield | TokenKind::Mod | TokenKind::Static | TokenKind::Volatile
-            | TokenKind::Union | TokenKind::Async | TokenKind::Await => {
+            TokenKind::Yield
+            | TokenKind::Mod
+            | TokenKind::Static
+            | TokenKind::Volatile
+            | TokenKind::Union
+            | TokenKind::Async
+            | TokenKind::Await => {
                 notes.push(format!(
                     "keyword `{}` no longer exists in v2; rewrite it by hand",
                     token.kind
@@ -316,12 +323,7 @@ fn wrap_function_body_in_raw(
     });
 }
 
-fn rewrite_deref(
-    tokens: &[Token],
-    index: usize,
-    edits: &mut Vec<Edit>,
-    notes: &mut Vec<String>,
-) {
+fn rewrite_deref(tokens: &[Token], index: usize, edits: &mut Vec<Edit>, notes: &mut Vec<String>) {
     let Some(first) = next_code(tokens, index) else {
         return;
     };
@@ -360,22 +362,14 @@ fn rewrite_deref(
 }
 
 /// Parses an old `*mut T` / `*const T` type and renders `MutPtr<T>` / `Ptr<T>`.
-fn parse_pointer_type(
-    tokens: &[Token],
-    index: usize,
-    source: &str,
-) -> Option<(usize, String)> {
+fn parse_pointer_type(tokens: &[Token], index: usize, source: &str) -> Option<(usize, String)> {
     if !is_type_position(prev_code(tokens, index).map(|p| &tokens[p])) {
         return None;
     }
     parse_pointer_type_at(tokens, index, source)
 }
 
-fn parse_pointer_type_at(
-    tokens: &[Token],
-    index: usize,
-    source: &str,
-) -> Option<(usize, String)> {
+fn parse_pointer_type_at(tokens: &[Token], index: usize, source: &str) -> Option<(usize, String)> {
     if tokens[index].kind != TokenKind::Star {
         return None;
     }
